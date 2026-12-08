@@ -1175,12 +1175,24 @@ pub fn run() {
                 "LocalAiMux storage startup failed: {}",
                 localmux_telemetry::redact_diagnostic(&error.to_string())
             );
-            tauri::Builder::default().plugin(tauri_plugin_dialog::init()).setup(move |app| {
-                use tauri_plugin_dialog::DialogExt;
-                let handle = app.handle().clone();
-                app.dialog().message("数据目录不可用或迁移未完成。未切换到空白历史。请检查原数据目录中的storage.json、待迁移目录与磁盘连接，再重启。 / Storage unavailable. Check storage.json, the data volume and pending migration, then restart.").title("LocalAiMux").show(move |_| handle.exit(1));
-                Ok(())
-            }).run(context).expect("storage error dialog");
+            let message = if error.kind() == std::io::ErrorKind::TimedOut {
+                "等待数据磁盘挂载超时。请连接或解锁磁盘，确认 Finder 能打开后再启动 LocalAiMux。 / The data volume did not mount in time. Connect or unlock it, then reopen LocalAiMux."
+            } else {
+                "数据目录不可用或迁移未完成。未切换到空白历史。请检查原数据目录中的storage.json、待迁移目录与磁盘连接，再重启。 / Storage unavailable. Check storage.json, the data volume and pending migration, then restart."
+            };
+            tauri::Builder::default()
+                .plugin(tauri_plugin_dialog::init())
+                .setup(move |app| {
+                    use tauri_plugin_dialog::DialogExt;
+                    let handle = app.handle().clone();
+                    app.dialog()
+                        .message(message)
+                        .title("LocalAiMux")
+                        .show(move |_| handle.exit(1));
+                    Ok(())
+                })
+                .run(context)
+                .expect("storage error dialog");
             return;
         }
     };
@@ -1224,9 +1236,12 @@ pub fn run() {
             // Keep the existing data directory when the visible app name changes.
             let data_dir = app.state::<data_storage::DataStorage>().active.clone();
             let key_dir = app.state::<data_storage::DataStorage>().anchor.clone();
-            let pool = tauri::async_runtime::block_on(localmux_storage::open(
-                &data_dir.join("localmux.db"),
-            ))?;
+            let database = data_dir.join("localmux.db");
+            let pool = if data_dir == key_dir {
+                tauri::async_runtime::block_on(localmux_storage::open(&database))?
+            } else {
+                tauri::async_runtime::block_on(localmux_storage::open_existing(&database))?
+            };
             let state = localmux_gateway::GatewayState::new(pool.clone());
             tauri::async_runtime::block_on(state.load_execution_limits())?;
             if let Some(json) = tauri::async_runtime::block_on(

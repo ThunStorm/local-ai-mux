@@ -13,10 +13,19 @@ pub async fn open(path: &Path) -> anyhow::Result<SqlitePool> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    open_database(path, true).await
+}
+
+/// Open a configured database without creating a replacement if it disappeared.
+pub async fn open_existing(path: &Path) -> anyhow::Result<SqlitePool> {
+    open_database(path, false).await
+}
+
+async fn open_database(path: &Path, create_if_missing: bool) -> anyhow::Result<SqlitePool> {
     let options = SqliteConnectOptions::new()
         .filename(path)
         .foreign_keys(true)
-        .create_if_missing(true);
+        .create_if_missing(create_if_missing);
     let pool = SqlitePool::connect_with(options).await?;
     MIGRATIONS.run(&pool).await?;
     recover_interrupted_calls(&pool).await?;
@@ -50,6 +59,14 @@ pub async fn save_setting_bool(pool: &SqlitePool, key: &str, value: bool) -> any
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn opening_existing_database_never_creates_a_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("localmux.db");
+        assert!(super::open_existing(&path).await.is_err());
+        assert!(!path.exists());
+    }
+
     #[tokio::test]
     async fn initializes_schema() {
         let dir = tempfile::tempdir().unwrap();

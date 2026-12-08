@@ -249,6 +249,54 @@ async fn migrate(anchor: &Path, config: &mut StorageConfig) -> io::Result<()> {
     let _ = fs::remove_file(marker);
     Ok(())
 }
+
+#[cfg(target_os = "macos")]
+const VOLUME_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[cfg(target_os = "macos")]
+async fn wait_for_mount(
+    deadline: tokio::time::Instant,
+    mut is_mounted: impl FnMut() -> io::Result<bool>,
+) -> io::Result<()> {
+    use std::time::Duration;
+    use tokio::time::{sleep_until, Instant};
+
+    while !is_mounted()? {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "数据磁盘未在等待期限内挂载",
+            ));
+        }
+        sleep_until(deadline.min(now + Duration::from_millis(250))).await;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+async fn wait_for_configured_volume(path: &Path, deadline: tokio::time::Instant) -> io::Result<()> {
+    use std::{os::unix::fs::MetadataExt, path::Component};
+
+    let volumes = Path::new("/Volumes");
+    let Ok(relative) = path.strip_prefix(volumes) else {
+        return Ok(());
+    };
+    let Some(Component::Normal(name)) = relative.components().next() else {
+        return Ok(());
+    };
+    let volume = volumes.join(name);
+    let parent_device = fs::metadata(volumes)?.dev();
+    wait_for_mount(deadline, || match fs::symlink_metadata(&volume) {
+        // A directory on the parent device can exist before the actual mount.
+        Ok(metadata) if metadata.is_dir() => Ok(metadata.dev() != parent_device),
+        Ok(_) => Err(err("数据磁盘挂载点不是目录")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    })
+    .await
+}
+
 impl DataStorage {
     pub async fn boot(anchor: PathBuf) -> io::Result<Self> {
         private_dir(&anchor)?;
@@ -265,13 +313,21 @@ impl DataStorage {
             .map_err(|_| err("LocalAiMux已运行，请先正常退出再启动"))?;
         let mut config = StorageConfig::load(&anchor)?;
         let current = config.active(&anchor);
-        if config.data_dir.is_some() && !current.join("localmux.db").is_file() {
-            return Err(err(
-                "自定义数据目录不可用，拒绝新建空白历史；请恢复磁盘或storage.json",
-            ));
-        }
+        #[cfg(target_os = "macos")]
+        let mount_deadline = tokio::time::Instant::now() + VOLUME_WAIT;
         if config.data_dir.is_some() {
+            #[cfg(target_os = "macos")]
+            wait_for_configured_volume(&current, mount_deadline).await?;
+            if !current.join("localmux.db").is_file() {
+                return Err(err(
+                    "自定义数据目录不可用，拒绝新建空白历史；请恢复磁盘或storage.json",
+                ));
+            }
             validate_data_root(&current)?;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(target) = &config.pending_data_dir {
+            wait_for_configured_volume(target, mount_deadline).await?;
         }
         migrate(&anchor, &mut config).await?;
         let active = config.active(&anchor);
@@ -606,6 +662,42 @@ mod tests {
         .unwrap();
         assert!(DataStorage::boot(anchor).await.is_err());
     }
+    #[cfg(target_os = "macos")]
+    #[tokio::test(start_paused = true)]
+    async fn mount_wait_continues_as_soon_as_the_volume_is_ready() {
+        use tokio::time::Instant;
+
+        let start = Instant::now();
+        let deadline = start + VOLUME_WAIT;
+        wait_for_mount(deadline, || Ok(true)).await.unwrap();
+        assert_eq!(Instant::now(), start);
+
+        let ready_at = start + std::time::Duration::from_secs(2);
+        wait_for_mount(deadline, || Ok(Instant::now() >= ready_at))
+            .await
+            .unwrap();
+        let finished = Instant::now();
+        assert!(finished >= ready_at && finished < deadline);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(start_paused = true)]
+    async fn mount_wait_stops_at_the_deadline_and_skips_permanent_errors() {
+        use tokio::time::Instant;
+
+        let start = Instant::now();
+        let deadline = start + VOLUME_WAIT;
+        let denied = wait_for_mount(deadline, || Err(io::ErrorKind::PermissionDenied.into()))
+            .await
+            .unwrap_err();
+        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(Instant::now(), start);
+
+        let timed_out = wait_for_mount(deadline, || Ok(false)).await.unwrap_err();
+        assert_eq!(timed_out.kind(), io::ErrorKind::TimedOut);
+        assert!(Instant::now() >= deadline);
+    }
+
     #[test]
     fn growth_is_unknown_until_one_hour_and_keeps_negative_net_change() {
         let dir = tempfile::tempdir().unwrap();
