@@ -32,6 +32,10 @@ mkdir -p "$HOME/Applications" "$ROOT/dist/localmux"
 STAGE="$(mktemp -d "$HOME/Applications/.localmux-deploy.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
 ditto "$SRC" "$STAGE/LocalAiMux.app"
+if [[ ! -f "$STAGE/LocalAiMux.app/Contents/_CodeSignature/CodeResources" ]]; then
+  codesign --force --sign - "$STAGE/LocalAiMux.app"
+fi
+codesign --verify --strict "$STAGE/LocalAiMux.app"
 
 if pgrep -x "$APP_PROCESS" >/dev/null; then
   osascript -e "tell application id \"$APP_ID\" to quit"
@@ -67,6 +71,18 @@ if ! pgrep -x "$APP_PROCESS" >/dev/null; then
   echo "LocalAiMux did not stay running" >&2
   exit 1
 fi
+
+LOGIN_DOMAIN="gui/$(id -u)"
+LOGIN_JOB="$LOGIN_DOMAIN/LocalAiMux"
+LOGIN_PLIST="$HOME/Library/LaunchAgents/LocalAiMux.plist"
+if [[ -f "$LOGIN_PLIST" ]] &&
+  [[ "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$LOGIN_PLIST" 2>/dev/null)" == "$DEST/Contents/MacOS/$APP_PROCESS" ]] &&
+  launchctl print "$LOGIN_JOB" >/dev/null 2>&1; then
+  # Re-register the existing agent against the installed executable's signature.
+  launchctl bootout "$LOGIN_JOB"
+  launchctl bootstrap "$LOGIN_DOMAIN" "$LOGIN_PLIST"
+fi
+
 ditto "$DEST" "$ROOT/dist/localmux/LocalAiMux.app"
 printf 'source_root=%s\nbranch=%s\ncommit=%s\nworking_tree=%s\nbinary_sha256=%s\n' "$ROOT" "$(git branch --show-current)" "$(git rev-parse --short HEAD)" "$(if [[ -n "$(git status --porcelain)" ]]; then echo modified; else echo clean; fi)" "$(shasum -a 256 "$DEST/Contents/MacOS/$APP_PROCESS" | awk '{print $1}')" > "$ROOT/dist/localmux/build-info.txt"
 echo "Installed and restarted: $DEST ($(git branch --show-current) $(git rev-parse --short HEAD))"

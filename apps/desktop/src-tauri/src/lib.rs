@@ -1184,7 +1184,8 @@ pub fn run() {
     let anchor =
         localmux_core::data_dir("LocalMux").expect("application data directory unavailable");
     let storage = match tauri::async_runtime::block_on(data_storage::DataStorage::boot(anchor)) {
-        Ok(storage) => storage,
+        Ok(Some(storage)) => storage,
+        Ok(None) => return,
         Err(error) => {
             // Never silently open an empty database after a path/migration failure.
             eprintln!(

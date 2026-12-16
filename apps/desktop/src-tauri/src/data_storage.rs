@@ -298,7 +298,8 @@ async fn wait_for_configured_volume(path: &Path, deadline: tokio::time::Instant)
 }
 
 impl DataStorage {
-    pub async fn boot(anchor: PathBuf) -> io::Result<Self> {
+    /// Returns `None` when another process already holds the desktop lock.
+    pub async fn boot(anchor: PathBuf) -> io::Result<Option<Self>> {
         private_dir(&anchor)?;
         let lock_path = anchor.join("desktop.lock");
         if fs::symlink_metadata(&lock_path).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -309,8 +310,11 @@ impl DataStorage {
             .truncate(false)
             .write(true)
             .open(lock_path)?;
-        lock.try_lock()
-            .map_err(|_| err("LocalAiMux已运行，请先正常退出再启动"))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(fs::TryLockError::Error(error)) => return Err(error),
+        }
         let mut config = StorageConfig::load(&anchor)?;
         let current = config.active(&anchor);
         #[cfg(target_os = "macos")]
@@ -332,13 +336,13 @@ impl DataStorage {
         migrate(&anchor, &mut config).await?;
         let active = config.active(&anchor);
         private_dir(&active)?;
-        Ok(Self {
+        Ok(Some(Self {
             anchor,
             active,
             policy: config.logs.clone(),
             config: Mutex::new(config),
             _lock: lock,
-        })
+        }))
     }
 }
 #[derive(Serialize)]
@@ -648,11 +652,11 @@ mod tests {
         pool.close().await;
     }
     #[tokio::test]
-    async fn missing_custom_db_and_second_instance_fail_closed() {
+    async fn second_instance_is_skipped_and_missing_custom_db_fails_closed() {
         let dir = tempfile::tempdir().unwrap();
         let anchor = dir.path().canonicalize().unwrap().join("anchor");
-        let running = DataStorage::boot(anchor.clone()).await.unwrap();
-        assert!(DataStorage::boot(anchor.clone()).await.is_err());
+        let running = DataStorage::boot(anchor.clone()).await.unwrap().unwrap();
+        assert!(DataStorage::boot(anchor.clone()).await.unwrap().is_none());
         drop(running);
         StorageConfig {
             data_dir: Some(dir.path().join("missing")),
@@ -660,7 +664,8 @@ mod tests {
         }
         .save(&anchor)
         .unwrap();
-        assert!(DataStorage::boot(anchor).await.is_err());
+        assert!(DataStorage::boot(anchor.clone()).await.is_err());
+        assert!(!anchor.join("localmux.db").exists());
     }
     #[cfg(target_os = "macos")]
     #[tokio::test(start_paused = true)]

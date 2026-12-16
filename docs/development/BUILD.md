@@ -21,10 +21,12 @@ Windows使用`pwsh scripts/verify.ps1`。SDK脚本只运行回环合成服务，
 
 Apple Silicon 本机部署使用 `aarch64-apple-darwin` Rust 工具链，可用 `rustc -vV` 核对 host。脚本在退出旧进程前用 `lipo` 校验应用二进制包含当前机器的原生架构。
 
+本机部署在暂存目录校验完整的 macOS 应用签名。构建产物缺少应用包资源签名时，脚本先为暂存副本添加临时签名。新版启动后重新载入原先已启用且指向本安装路径的登录代理，使其使用当前应用签名。安装后以 `codesign --verify --strict` 检查签名，以 `build-info.txt` 核对安装版主程序的 SHA256。
+
 部署闭环：
 
 1. 确认API active_tasks与DB in_progress均0，SQLite逻辑备份（0600）、integrity/FK检查，记录Key/权限/连接/历史与设置摘要。
-2. 执行部署脚本，核对安装/release/build-info主程序SHA256、实际Mach-O架构和PID存活；不能用DMG文件名推定架构。
+2. 执行部署脚本，核对安装版与 `build-info.txt` 的主程序 SHA256、实际 Mach-O 架构、应用签名和 PID 存活。
 3. 原生界面确认当前版本、页面与CLI30–1200秒设置；可临时保存1200验证后恢复原值，记录真实变化，不改其他配置。
 4. 恢复部署前API运行状态，核对health版本/总期1200及当前空闲值、任务0、数据/权限保持。
 
