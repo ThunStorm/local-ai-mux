@@ -8,7 +8,7 @@ import config from "../src-tauri/tauri.conf.json";
 import MacShell, { type Locale, type Theme, type View } from "./MacShell";
 import Overview from "./Overview";
 import ApiQuickSetup from "./ApiQuickSetup";
-import ApplicationInventory, { type ConnectionVerification, type Detection, type QuotaBucket } from "./ApplicationInventory";
+import ApplicationInventory, { type ConnectionVerification, type Detection, type QuotaBucket, type VerificationBatch, type VerificationTarget } from "./ApplicationInventory";
 import QuotaLines from "./QuotaLines";
 import "./App.css";
 
@@ -62,8 +62,10 @@ function App() {
   const [authStatuses, setAuthStatuses] = useState<Record<string, AuthStatus>>({});
   const [modelTests, setModelTests] = useState<Record<string, ModelTestStatus>>({});
   const loginAttempts = useRef<Record<string, number>>({});
-  const [connecting, setConnecting] = useState<string | null>(null);
+  const [connectionBusy, setConnectionBusy] = useState(false);
   const [connectionVerifications, setConnectionVerifications] = useState<Record<string, ConnectionVerification>>({});
+  const [verificationBatch, setVerificationBatch] = useState<VerificationBatch | null>(null);
+  const [verificationRefreshFailed, setVerificationRefreshFailed] = useState(false);
   const [key, setKey] = useState<NewApiKey | null>(null);
   const [keys, setKeys] = useState<KeySummary[]>([]);
   const [keyPolicy, setKeyPolicy] = useState<KeyPolicy>(defaultKeyPolicy);
@@ -127,6 +129,8 @@ function App() {
 
   async function rescan() {
     setScanning(true); setError("");
+    setVerificationBatch(null);
+    setVerificationRefreshFailed(false);
     try { setReport(await invoke<ScanReport>("scan_apps")); }
     catch (cause) { setError(String(cause)); }
     finally { setScanning(false); }
@@ -160,10 +164,9 @@ function App() {
     try { await invoke(running ? "gateway_stop" : "gateway_start"); setRunning(await invoke<boolean>("gateway_status")); }
     catch (cause) { setError(String(cause)); }
   }
-  async function connectApp(appId: string, executable: string) {
+  async function verifyConnection({ id: appId, executable }: VerificationTarget) {
     const isMimoCode = appId === "mimo";
     const connectionId = isMimoCode ? "mimocode" : appId;
-    setConnecting(connectionId); setError("");
     setConnectionVerifications(current => ({ ...current, [appId]: { executable, status: "VERIFYING" } }));
     try {
       const models = isMimoCode
@@ -187,20 +190,46 @@ function App() {
         detail = "官方 CLI 返回的模型目录无法识别，请更新 CLI 后重试。";
       }
       setConnectionVerifications(current => ({ ...current, [appId]: { executable, status: "FAILED", detail } }));
-      setConnecting(null);
       return false;
     }
-    const refreshes = [invoke<[string, string | null][]>("routing_status").then(setRouteStatus)];
-    if (!isMimoCode) refreshes.push(invoke<QuotaBucket[]>("quota_buckets").then(setQuotaBuckets));
-    const refreshResults = await Promise.allSettled(refreshes);
-    if (refreshResults.some(result => result.status === "rejected")) {
-      setError(locale === "zh" ? "连接验证已通过，本地路由或额度刷新失败。" : "Connection verified. Refreshing local routing or quota failed.");
-    }
-    setConnecting(null);
     return true;
   }
+  async function verifyConnections(targets: VerificationTarget[], skipped?: number) {
+    if (connectionBusy || scanning || !targets.length) return false;
+    setConnectionBusy(true);
+    setError("");
+    setVerificationRefreshFailed(false);
+    const batch = skipped === undefined ? null : { total: targets.length, completed: 0, passed: 0, skipped };
+    setVerificationBatch(batch);
+    if (batch) {
+      const queued = Object.fromEntries(targets.map(({ id, executable }) => [id, { executable, status: "QUEUED" as const }]));
+      setConnectionVerifications(current => ({ ...current, ...queued }));
+    }
+    try {
+      let completed = 0;
+      let passed = 0;
+      let refreshQuota = false;
+      for (const target of targets) {
+        if (await verifyConnection(target)) {
+          passed++;
+          refreshQuota ||= target.id !== "mimo";
+        }
+        completed++;
+        if (batch) setVerificationBatch({ ...batch, completed, passed });
+      }
+      if (passed) {
+        const refreshes = [invoke<[string, string | null][]>("routing_status").then(setRouteStatus)];
+        if (refreshQuota) refreshes.push(invoke<QuotaBucket[]>("quota_buckets").then(setQuotaBuckets));
+        const results = await Promise.allSettled(refreshes);
+        setVerificationRefreshFailed(results.some(result => result.status === "rejected"));
+      }
+      return passed === targets.length;
+    } finally {
+      setConnectionBusy(false);
+    }
+  }
   async function loginCli(appId: string, executable: string) {
-    setConnecting(`${appId}-login`); setError(""); setAuthMessage("");
+    setConnectionBusy(true); setError(""); setAuthMessage("");
     try {
       await invoke("cli_login", { appId, executable });
       setAuthStatuses(current => ({ ...current, [executable]: "LOGIN_PENDING" }));
@@ -225,7 +254,7 @@ function App() {
       };
       window.setTimeout(() => { void poll(18); }, 3_000);
     } catch (cause) { setError(String(cause)); }
-    finally { setConnecting(null); }
+    finally { setConnectionBusy(false); }
   }
   async function verifyAppModel(model: string) {
     setModelTests(current => ({ ...current, [model]: "VERIFYING" })); setError("");
@@ -243,7 +272,7 @@ function App() {
     }
   }
   async function disconnectApp(appId: string) {
-    setConnecting(appId); setError("");
+    setConnectionBusy(true); setError("");
     try {
       await invoke("disconnect_app", { appId });
       setConnectedApps(current => current.filter(([id]) => id !== appId));
@@ -253,7 +282,7 @@ function App() {
       setRouteStatus(await invoke<[string, string | null][]>("routing_status"));
       setQuotaBuckets(await invoke<QuotaBucket[]>("quota_buckets"));
     } catch (cause) { setError(String(cause)); }
-    finally { setConnecting(null); }
+    finally { setConnectionBusy(false); }
   }
   async function toggleDetectedApp(appId: string, installPath: string) {
     setAddingApp(installPath); setError("");
@@ -333,12 +362,10 @@ function App() {
   return <MacShell view={view} onView={setView} locale={locale} onLocale={setLocale} theme={theme} onTheme={setTheme} version={config.version}>
     {error?.view === view && <p className="alert" role="alert">{error.message}</p>}
     {view === "home" && <Overview locale={locale} applications={shownApplications} connected={connectedApps} quotaBuckets={quotaBuckets} running={running} firstRun={firstRun} onLeaveFirstRun={leaveFirstRun} onView={setView} />}
-    {view === "discover" && <section className="page"><header className="page-heading"><div><h1>{t.discover}</h1><p>{locale === "zh" ? `发现 ${report ? new Set(shownApplications.map(app => app.app_id)).size : "…"} 个应用 · 已保存 ${connectedApps.length} 个连接` : `${report ? new Set(shownApplications.map(app => app.app_id)).size : "…"} apps found · ${connectedApps.length} saved connections`}</p></div><button onClick={rescan} disabled={scanning}>{scanning ? t.scanning : t.scan}</button></header>
-      {!report && error?.view !== view && <p aria-live="polite">{t.scanning}</p>}
-      {report && <>{shownApplications.length === 0 && <p className="empty">{t.none}</p>}
-        {authMessage && <p className="notice" role="status">{authMessage}</p>}
-        <ApplicationInventory runtimeStatuses={runtimeStatuses} applications={shownApplications} connected={connectedApps} added={addedApps} selectedModels={selectedModels} authStatuses={authStatuses} connectionVerifications={connectionVerifications} modelTests={modelTests} quotaBuckets={quotaBuckets} connecting={connecting} adding={addingApp} locale={locale} onConnect={connectApp} onCheckAuth={checkCliAuth} onCliLogin={loginCli} onVerifyModel={verifyAppModel} onHide={hideApp} onDisconnect={disconnectApp} onToggleAdded={toggleDetectedApp} />
-        {hiddenApplications.length > 0 && <details className="roots"><summary>{locale === "zh" ? `已移出列表 (${hiddenApplications.length})` : `Hidden apps (${hiddenApplications.length})`}</summary><ul>{hiddenApplications.map(([id, name]) => <li key={id}>{name} <button className="quiet" onClick={() => restoreApp(id)}>{locale === "zh" ? "恢复显示" : "Restore"}</button></li>)}</ul></details>}
+    {view === "discover" && <section className="page">
+      <ApplicationInventory runtimeStatuses={runtimeStatuses} applications={shownApplications} connected={connectedApps} added={addedApps} selectedModels={selectedModels} authStatuses={authStatuses} connectionVerifications={connectionVerifications} modelTests={modelTests} quotaBuckets={quotaBuckets} busy={connectionBusy} scanning={scanning} scanned={report !== null} scanFailed={error?.view === view} authMessage={authMessage} batch={verificationBatch} refreshFailed={verificationRefreshFailed} adding={addingApp} locale={locale} onVerify={verifyConnections} onRescan={rescan} onCheckAuth={checkCliAuth} onCliLogin={loginCli} onVerifyModel={verifyAppModel} onHide={hideApp} onDisconnect={disconnectApp} onToggleAdded={toggleDetectedApp} />
+      {report && <>
+        {hiddenApplications.length > 0 && <details className="roots"><summary>{locale === "zh" ? `已移出列表 (${hiddenApplications.length})` : `Hidden apps (${hiddenApplications.length})`}</summary><ul>{hiddenApplications.map(([id, name]) => <li key={id}>{name} <button className="quiet" disabled={connectionBusy} onClick={() => restoreApp(id)}>{locale === "zh" ? "恢复显示" : "Restore"}</button></li>)}</ul></details>}
         {report.applications.some(app => app.app_id === "qoder" && app.detection_source !== "executable") && !report.applications.some(app => app.app_id === "qoder" && isConnectable(app)) && <p className="notice">{locale === "zh" ? "Qoder 桌面版未提供可调用 CLI。请按官方说明安装并登录 Qoder CLI，然后重新扫描。" : "Install and sign in to the official Qoder CLI, then rescan."} <a href="https://docs.qoder.com/cli/installation" target="_blank" rel="noreferrer">{locale === "zh" ? "官方安装说明" : "Official installation guide"}</a></p>}
         <details className="roots"><summary>{t.roots} ({report.scanned_roots.length})</summary><ul>{report.scanned_roots.map(root => <li key={root}>{root}</li>)}</ul></details></>}
     </section>}

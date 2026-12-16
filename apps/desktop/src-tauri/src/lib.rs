@@ -1,6 +1,6 @@
 mod data_storage;
 mod session_export;
-use localmux_adapter_sdk::Adapter;
+use localmux_adapter_sdk::{Adapter, AdapterError};
 mod default_key;
 mod native_material;
 mod playground;
@@ -38,6 +38,7 @@ struct GatewayControl {
 
 struct MimoCodeSession {
     executable: String,
+    adapter: Arc<dyn Adapter>,
     _child: tokio::process::Child,
     _dir: tempfile::TempDir,
     token_id: String,
@@ -521,16 +522,29 @@ async fn connect_mimocode(
     control: tauri::State<'_, GatewayControl>,
     executable: String,
 ) -> Result<Vec<String>, String> {
+    let mut slot = control.mimocode.lock().await;
+    if let Some(session) = slot.as_ref() {
+        if session.executable != executable {
+            return Err("MiMo Code 已使用另一安装路径连接，请先断开".into());
+        }
+        let models = session
+            .adapter
+            .list_models()
+            .await
+            .map_err(|error| match error {
+                AdapterError::AuthRequired => "MiMo Code 会话令牌已失效，请断开后重新连接".into(),
+                other => other.to_string(),
+            })?;
+        let ids = models.iter().map(|model| model.id.clone()).collect();
+        control.state.seed_catalog("mimocode", models).await;
+        return Ok(ids);
+    }
     let candidate = executable.clone();
     let valid = tokio::task::spawn_blocking(move || scanned_cli("mimo", &candidate))
         .await
         .map_err(|error| error.to_string())?;
     if !valid {
         return Err("请选择已扫描到的 MiMo Code CLI".into());
-    }
-    let mut slot = control.mimocode.lock().await;
-    if slot.is_some() {
-        return Err("MiMo Code 已连接，请先断开".into());
     }
     let dir = tempfile::tempdir().map_err(|_| "无法创建 MiMo Code 临时目录")?;
     let mut child = tokio::process::Command::new(&executable)
@@ -604,10 +618,12 @@ async fn connect_mimocode(
         let _ = revoke_mimocode_token(&executable, dir.path(), &scoped.id).await;
     }
     let models = models?;
-    control.state.register(Arc::new(adapter)).await;
+    let adapter = Arc::new(adapter);
+    control.state.register(adapter.clone()).await;
     control.state.seed_catalog("mimocode", models.clone()).await;
     *slot = Some(MimoCodeSession {
         executable,
+        adapter,
         _child: child,
         _dir: dir,
         token_id: scoped.id,
