@@ -29,6 +29,11 @@ struct PendingMapping {
 struct ContentCapture {
     generation: i64,
     raw_answer: String,
+    last_sanitized: Option<String>,
+    #[cfg(test)]
+    measured_payload_bytes: usize,
+    #[cfg(test)]
+    measured_writes: usize,
 }
 fn redact_value(value: &serde_json::Value) -> serde_json::Value {
     match value {
@@ -99,6 +104,11 @@ impl Call {
                 *self.capture.lock().await = Some(ContentCapture {
                     generation,
                     raw_answer: String::new(),
+                    last_sanitized: None,
+                    #[cfg(test)]
+                    measured_payload_bytes: 0,
+                    #[cfg(test)]
+                    measured_writes: 0,
                 });
             }
         }
@@ -134,12 +144,49 @@ impl Call {
         let Some(content) = capture.as_mut() else {
             return Ok(());
         };
+        let previous_raw_len = content.raw_answer.len();
         content.raw_answer.push_str(delta);
         let id = self.record.as_ref().unwrap().lock().unwrap().id.clone();
-        // ponytail: re-redact snapshots for cross-chunk credentials; move to a streaming sanitizer only if measured long-output latency warrants it.
+        // Re-evaluate the full text so a credential completed by this delta can
+        // replace an earlier suffix. Commit the exact sanitized snapshot before forwarding.
         let safe = localmux_telemetry::redact_credentials_snapshot(&content.raw_answer);
-        if !localmux_storage::update_content(&self.pool, &id, content.generation, &safe).await? {
-            *capture = None;
+        let previous = content
+            .last_sanitized
+            .as_deref()
+            .unwrap_or(&content.raw_answer[..previous_raw_len]);
+        let append = (content.last_sanitized.is_none()
+            && matches!(&safe, std::borrow::Cow::Borrowed(_)))
+            || safe.starts_with(previous);
+        let write = if append {
+            &safe[previous.len()..]
+        } else {
+            safe.as_ref()
+        };
+        #[cfg(test)]
+        {
+            content.measured_payload_bytes += write.len();
+            content.measured_writes += 1;
+        }
+        match localmux_storage::write_content_answer(
+            &self.pool,
+            &id,
+            content.generation,
+            write,
+            append,
+        )
+        .await
+        {
+            Ok(true) => {
+                content.last_sanitized = match safe {
+                    std::borrow::Cow::Owned(text) => Some(text),
+                    std::borrow::Cow::Borrowed(_) => None,
+                };
+            }
+            Ok(false) => *capture = None,
+            Err(error) => {
+                content.raw_answer.truncate(previous_raw_len);
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -640,6 +687,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn suffix_writes_replace_prior_text_when_a_redaction_changes() {
+        let pool = localmux_storage::open_memory().await.unwrap();
+        localmux_storage::set_recording(&pool, true).await.unwrap();
+        let mut budget = execution::ExecutionBudget::default();
+        budget.snapshot_recording(&pool).await;
+        let mut guard = CallGuard::start(&pool, None, "api", "chat", "mock/echo", true, true)
+            .await
+            .unwrap()
+            .with_budget(budget);
+        let call = guard.call();
+        call.request(&serde_json::json!([{"role":"user","content":"fixture"}]))
+            .await
+            .unwrap();
+        let id = guard.snapshot().unwrap().id;
+        let mut raw = String::new();
+        for delta in [
+            "前缀\0😀 ",
+            "api_key",
+            "=synthetic",
+            " 保留 ",
+            " lmx_",
+            "hidden",
+            " 结束",
+        ] {
+            raw.push_str(delta);
+            call.answer(delta).await.unwrap();
+            let body = localmux_storage::call_content(&pool, &id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(body.answer, localmux_telemetry::redact_credentials(&raw));
+        }
+        guard.persist().await.unwrap();
+        let body = localmux_storage::call_content(&pool, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(body.state, "partial");
+        assert!(body.answer.contains("前缀\0😀"));
+        assert!(!body.answer.contains("synthetic"));
+        assert!(!body.answer.contains("hidden"));
+    }
+
+    #[tokio::test]
     async fn full_unicode_dialogue_is_not_silently_truncated() {
         let pool = localmux_storage::open_memory().await.unwrap();
         localmux_storage::set_recording(&pool, true).await.unwrap();
@@ -710,3 +801,7 @@ mod tests {
         assert_eq!(record.error_code.as_deref(), Some("LMX_INTERNAL_ERROR"));
     }
 }
+
+#[cfg(test)]
+#[path = "recording_benchmark.rs"]
+mod benchmark;

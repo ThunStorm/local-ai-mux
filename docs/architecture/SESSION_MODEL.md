@@ -29,7 +29,7 @@ LocalAiMux Conversation 与 Provider 原生 session 分开存储。`conversation
 
 “记录对话内容”默认关闭，选择保存在 SQLite 并跨重启保留。关闭时原元数据记录继续存在；开启后，新调用在入口处保存完整 Chat messages（含 system/developer/user/assistant 与请求携带的历史）或 Responses input，保存 Gateway 实际收到的模型回答。显式短测试同样覆盖。开关不发起生成，也不改变原消息转发、能力/权限或费用策略。`store:false` 优先关闭本次元数据、正文与 Responses 映射保存。
 
-`call_recording_settings` 保存 enabled 与 generation；`call_contents` 按 call_id 保存 request_json、response_text、录制代次和状态，外键级联清理。输入先落库；流式每个被接受的文字 delta 在向客户端转发前以完整脱敏快照落库，正常/失败/超时/截断/过滤/取消均保留已收到的内容。完整终态仍在完成帧前提交；客户端取消的元数据补写继续异步，重启把遗留正文标为 partial。已录内容不会自动注入后续上下文或用于跨 Provider 续接。
+`call_recording_settings` 保存 enabled 与 generation；`call_contents` 按 call_id 保存 request_json、response_text、录制代次和状态，外键级联清理。输入先落库；流式每个被接受的文字 delta 在向客户端转发前都形成完整脱敏快照。已保存的正文仍是其前缀时，数据库写入新增后缀；跨片脱敏改变已保存文字时，以完整脱敏快照替换，正常/失败/超时/截断/过滤/取消均保留已收到的内容。完整终态仍在完成帧前提交；客户端取消的元数据补写继续异步，重启把遗留正文标为 partial。已录内容不会自动注入后续上下文或用于跨 Provider 续接。
 
 关闭在一个事务中关闭开关、递增代次并将正在录制的正文标为 stopped；Gateway 入站时固定开关许可及代次，输入落库时原子检查 enabled 和同一代次，输出写入额外检查 recording 状态。关闭提交后的增量、尚未返回的非流式结果不会继续写入；重新开启只影响新调用，不续录旧调用，已保存的输入/回答保留。调用开始时未开启的不做中途补录，旧元数据记录不回填。状态为 recording / complete / partial / stopped，反映正文捕获的范围，不代替元数据结果与上游取消保证。
 

@@ -442,9 +442,29 @@ pub async fn update_content(
     generation: i64,
     response: &str,
 ) -> anyhow::Result<bool> {
-    Ok(sqlx::query("UPDATE call_contents SET response_text=? WHERE call_id=? AND recording_generation=? AND state='recording' AND EXISTS(SELECT 1 FROM call_recording_settings WHERE id=1 AND enabled=1 AND generation=?)")
-        .bind(response).bind(id).bind(generation).bind(generation).execute(pool).await?.rows_affected()==1)
+    write_content_answer(pool, id, generation, response, false).await
 }
+
+/// Append only an already-sanitized suffix. The caller supplies a snapshot when the
+/// previously stored text is no longer a prefix of the newly sanitized answer.
+pub async fn write_content_answer(
+    pool: &SqlitePool,
+    id: &str,
+    generation: i64,
+    response: &str,
+    append: bool,
+) -> anyhow::Result<bool> {
+    Ok(sqlx::query("UPDATE call_contents
+        SET response_text=CASE WHEN ?1 THEN response_text || ?2 ELSE ?2 END
+        WHERE call_id=?3 AND recording_generation=?4 AND state='recording'
+          AND EXISTS(SELECT 1 FROM call_recording_settings WHERE id=1 AND enabled=1 AND generation=?4)")
+        .bind(append)
+        .bind(response)
+        .bind(id)
+        .bind(generation)
+        .execute(pool).await?.rows_affected()==1)
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct CallContent {
     pub messages: serde_json::Value,
@@ -505,6 +525,11 @@ mod content_tests {
         assert!(update_content(&pool, &record.id, generation, "部分文字")
             .await
             .unwrap());
+        assert!(
+            write_content_answer(&pool, &record.id, generation, "续写", true)
+                .await
+                .unwrap()
+        );
         pool.close().await;
         drop(pool);
         let pool = crate::open(&path).await.unwrap();
@@ -519,16 +544,18 @@ mod content_tests {
         );
         set_recording(&pool, false).await.unwrap();
         set_recording(&pool, true).await.unwrap();
-        assert!(!update_content(&pool, &record.id, generation, "不应写入")
-            .await
-            .unwrap());
+        assert!(
+            !write_content_answer(&pool, &record.id, generation, "不应写入", true)
+                .await
+                .unwrap()
+        );
         assert_eq!(
             call_content(&pool, &record.id)
                 .await
                 .unwrap()
                 .unwrap()
                 .answer,
-            "部分文字"
+            "部分文字续写"
         );
         delete_calls(&pool, Some(&record.id)).await.unwrap();
         assert!(call_content(&pool, &record.id).await.unwrap().is_none());

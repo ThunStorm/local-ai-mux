@@ -60,3 +60,12 @@
 | Gateway、Adapter SDK、Desktop 严格 Clippy | 退出 0 | `stage04-clippy.log` |
 | `LOCALMUX_TEST_PORT=18329 bash scripts/sdk-smoke.sh` | 两套 SDK 各 25 通过 | `stage04-sdk.log` |
 | `bash scripts/verify.sh` | 退出 0，Rust 174 通过、2 忽略，前端 15 通过及类型/构建通过 | `stage04-verify.log` |
+
+## Stage 05 / WP04B
+
+| 命令或专项 | 结果 | 日志 |
+|---|---|---|
+| `cargo test --locked --release -p localmux-gateway --lib --no-run` 与 `file` | 前后 Release 构建通过，Mach-O ARM64 | `stage05-release-before-build.log`、`stage05-release-after-build.log` |
+| ARM64 Release，三个场景各三轮，前后共 18 次 | 全部退出 0，每个有录制场景逐字核对脱敏结果 | `stage05-before.log`、`stage05-after.log`、[指标](stage-05/ACCEPTANCE.md) |
+| Release 后缀与 Debug 调用记录、Gateway、Storage、Telemetry | Release 1 通过，Debug 45 通过、默认忽略基准 1 项 | `stage05-regression.log` |
+| Storage 追加持久化后重开恢复测试 | 退出 0，14 通过 | `stage05-storage-recovery.log` |

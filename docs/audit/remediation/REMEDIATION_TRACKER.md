@@ -15,7 +15,7 @@
 | LOCAL-009 | P1 | 旧短测结果覆盖重连后的新型号状态 | 已关闭，旧短测与 IPC 结果拒收。见[验收](stage-04/ACCEPTANCE.md) |
 | LOCAL-010 | P1 | 组长先退出后子进程可继续运行 | 部分关闭，ARM64 Unix 组长先退出回归通过，Windows 原生 BLOCKED。见[验收](stage-04/ACCEPTANCE.md) |
 | LOCAL-011 | P1 | 生成成功与客户端投递不可区分 | 已关闭，独立终态与不可盲重试的错误。见[验收](stage-04/ACCEPTANCE.md) |
-| LOCAL-012 | P2 | 长流录制累计写放大 | WP04B | 开放，待对应工作包 |
+| LOCAL-012 | P2 | 长流录制累计写放大 | WP04B | 部分关闭，逻辑绑定量下降，物理写入未知，混合场景 CPU/RSS 上升。见[验收](stage-05/ACCEPTANCE.md) |
 | LOCAL-013 | P2 | 托盘启停未同步主窗口状态 | 已关闭离线逻辑，原生托盘交互 BLOCKED。见[验收](stage-04/ACCEPTANCE.md) |
 | LOCAL-014 | P2 | MiMo 开放平台连接文档指向已移除表单 | WP06 | 本轮范围外，后续规划 |
 | LOCAL-015 | P0 | 默认 Key 跨存储崩溃恢复缺口 | WP05 | 本轮范围外，后续规划 |
