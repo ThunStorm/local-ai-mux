@@ -1,5 +1,7 @@
 # Stage 06 / WP10a 综合验收
 
+本页保留首次验收。下游修复与实际本机部署结果见[授权续办](AUTHORIZED_FOLLOWUP.md)。
+
 **门禁 BLOCKED。** LocalAiMux 离线候选综合检查通过。do-not-litter 在已经派发且本地持久化失败后重复发送生成请求，阻断下游验收及合并建议。
 
 | 验证 | 结果 |

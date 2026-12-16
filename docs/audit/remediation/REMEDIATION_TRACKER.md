@@ -15,7 +15,7 @@
 | LOCAL-009 | P1 | 旧短测结果覆盖重连后的新型号状态 | 已关闭，旧短测与 IPC 结果拒收。见[验收](stage-04/ACCEPTANCE.md) |
 | LOCAL-010 | P1 | 组长先退出后子进程可继续运行 | 部分关闭，ARM64 Unix 组长先退出回归通过，Windows 原生 BLOCKED。见[验收](stage-04/ACCEPTANCE.md) |
 | LOCAL-011 | P1 | 生成成功与客户端投递不可区分 | 已关闭，独立终态与不可盲重试的错误。见[验收](stage-04/ACCEPTANCE.md) |
-| LOCAL-012 | P2 | 长流录制累计写放大 | WP04B | 部分关闭，逻辑绑定量下降，物理写入未知，混合场景 CPU/RSS 上升。见[验收](stage-05/ACCEPTANCE.md) |
+| LOCAL-012 | P2 | 长流录制累计写放大 | WP04B | 部分关闭，逻辑绑定量下降，内核计入进程的写入无明显下降，混合场景 CPU/RSS 上升。见[续办验收](stage-06/AUTHORIZED_FOLLOWUP.md) |
 | LOCAL-013 | P2 | 托盘启停未同步主窗口状态 | 已关闭离线逻辑，原生托盘交互 BLOCKED。见[验收](stage-04/ACCEPTANCE.md) |
 | LOCAL-014 | P2 | MiMo 开放平台连接文档指向已移除表单 | WP06 | 本轮范围外，后续规划 |
 | LOCAL-015 | P0 | 默认 Key 跨存储崩溃恢复缺口 | WP05 | 本轮范围外，后续规划 |
@@ -24,6 +24,6 @@
 | LOCAL-018 | P0 | Unix 开发 Key 文件不满足正式发行安全存储门禁 | WP05 | 本轮范围外，后续规划 |
 | LOCAL-019 | P2 | HTTP 发送错误丢失本地超时归因 | 已关闭，HTTP Adapter 期限归因。见[验收](stage-04/ACCEPTANCE.md) |
 | LOCAL-020 | P2 | 周期 IPC 旧快照覆盖新的运行状态 | 已关闭，轮询按资源丢弃旧成功及旧错误。见[验收](stage-04/ACCEPTANCE.md) |
-| LOCAL-021 | P2 | 已加载登录代理重新注册缺少失败补偿 | WP10 | 已关闭隔离缺陷，真实安装与下次登录 BLOCKED。见[验收](stage-02/ACCEPTANCE.md) |
+| LOCAL-021 | P2 | 已加载登录代理重新注册缺少失败补偿 | WP10 | 已关闭，隔离故障回归及真实安装和代理重新加载通过，下次登录待验。见[续办](stage-06/AUTHORIZED_FOLLOWUP.md) |
 
-Stage 06 额外阻断为 do-not-litter 对已派发后的终态持久化 500 重试。官方 SDK 在同一合成故障中只发一次 POST。原缺陷编号保持 21 项，详见[下游验收](stage-06/ACCEPTANCE.md)。
+Stage 06 首次下游持久化 500 重试阻断已由 fcc58a6 在联合合成验收中关闭。生产下游部署另验，详见[授权续办](stage-06/AUTHORIZED_FOLLOWUP.md)。

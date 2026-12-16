@@ -80,3 +80,17 @@
 | 部署语法和 13 项隔离脚本回归 | 退出 0 | `stage06-deploy.log` |
 | App 处理函数模拟 IPC 回放 | 批量汇总、MiMo 同路径、过时短测、失效提示通过 | `stage06-inventory.log` |
 | 下游当前客户端合成合同，端口 18331 | 退出 1，5 通过，持久化 500 重试用例失败；实际响应头两次均为 false | `stage06-downstream.log` |
+
+## 授权续办
+
+| 专项 | 结果 | 日志 |
+|---|---|---|
+| 新 do-not-litter 候选真实客户端消费隔离 Gateway | 6/6，已派发持久化失败只 POST 一次 | `authorized-downstream-contract.log` |
+| 下游后端全量 | 1107 通过、4 跳过，Ruff 通过 | `authorized-downstream-pytest.log` |
+| 本地打包、重部署及原登录代理 | 退出 0 | `authorized-package.log`、`authorized-deploy.log` |
+| ARM64、签名、包指纹、原生启停与回环健康 | 通过，API 恢复原停止状态 | `authorized-post-install.log`、`authorized-loopback-health.json` |
+| Schema 13、完整性、外键与业务表等价 | 通过，仅正常启动额度表刷新 | `authorized-db-final.log` |
+
+备份、运行版本及原生待测项见[授权续办验收](stage-06/AUTHORIZED_FOLLOWUP.md)。
+
+长流补测前后各六次均通过。日志 `authorized-recording-kernel-io.log`，同级 `recording-kernel-io.c` 和 `authorized-kernel-io-switch.patch` 为本次临时可复现夹具。
