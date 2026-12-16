@@ -21,7 +21,9 @@ Windows使用`pwsh scripts/verify.ps1`。SDK脚本只运行回环合成服务，
 
 Apple Silicon 本机部署使用 `aarch64-apple-darwin` Rust 工具链，可用 `rustc -vV` 核对 host。脚本在退出旧进程前用 `lipo` 校验应用二进制包含当前机器的原生架构。
 
-本机部署在暂存目录校验完整的 macOS 应用签名。构建产物缺少应用包资源签名时，脚本先为暂存副本添加临时签名。新版启动后重新载入原先已启用且指向本安装路径的登录代理，使其使用当前应用签名。安装后以 `codesign --verify --strict` 检查签名，以 `build-info.txt` 核对安装版主程序的 SHA256。
+本机部署在暂存目录校验完整的 macOS 应用签名。构建产物缺少应用包资源签名时，脚本先为暂存副本添加临时签名。新版启动后重新载入已加载且 plist 和运行定义均指向本安装路径的登录代理，使其使用当前应用签名。卸载后重载失败时，用原 plist 受控重试一次。脚本分别输出应用替换、启动、代理、导出副本及构建记录状态；部分完成时返回非零并给出保存旧应用、原构建记录和已捕获 plist 的目录。启动失败时回滚旧包，原程序曾运行时尝试正常重启。
+
+替换前将旧 `build-info.txt` 移至暂存目录；安装版二进制、签名后候选和导出副本的 SHA256 一致时才发布新记录。构建记录发布失败时，旧记录留在恢复目录。本机安装后用 `codesign --verify --strict` 与 `build-info.txt` 核对。HUP、INT 和 TERM 走清理与恢复路径；遇到 SIGKILL 或断电时，检查残留的 `.localmux-deploy.*`、`.localmux-export.*` 与实际安装状态后再操作。离线恢复回归使用 `python3 tests/deployment/test_deploy_local_macos.py`。
 
 部署闭环：
 

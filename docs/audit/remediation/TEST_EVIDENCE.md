@@ -30,3 +30,11 @@
 | `cargo test --locked -p localmux-gateway -p localmux-storage -p localmux-core -p localmux-telemetry` | 退出 0，77 通过，1 项真实 CLI 目录测试忽略 | `stage01-rust.log` |
 | `LOCALMUX_TEST_PORT=18327 bash scripts/sdk-smoke.sh` | 退出 0，两套 SDK 各 25 通过 | `stage01-sdk.log` |
 | 发布/文档链接、`cargo fmt --check`、`git diff --check` | 退出 0 | [验收](stage-01/ACCEPTANCE.md) |
+
+## Stage 02 / WP10
+
+| 命令 | 结果 | 日志 |
+|---|---|---|
+| `bash -n scripts/deploy-local-macos.sh` | 退出 0 | 脚本语法 |
+| `python3 tests/deployment/test_deploy_local_macos.py` | 退出 0，13 个方法通过 | `stage02-deploy.log` |
+| `bash scripts/verify.sh` | 退出 0，Rust 162 通过、2 忽略，前端 12 通过，类型检查及构建通过 | `stage02-verify.log` |
