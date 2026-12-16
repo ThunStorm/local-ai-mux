@@ -25,3 +25,5 @@
 | LOCAL-019 | P2 | HTTP 发送错误丢失本地超时归因 | 已关闭，HTTP Adapter 期限归因。见[验收](stage-04/ACCEPTANCE.md) |
 | LOCAL-020 | P2 | 周期 IPC 旧快照覆盖新的运行状态 | 已关闭，轮询按资源丢弃旧成功及旧错误。见[验收](stage-04/ACCEPTANCE.md) |
 | LOCAL-021 | P2 | 已加载登录代理重新注册缺少失败补偿 | WP10 | 已关闭隔离缺陷，真实安装与下次登录 BLOCKED。见[验收](stage-02/ACCEPTANCE.md) |
+
+Stage 06 额外阻断为 do-not-litter 对已派发后的终态持久化 500 重试。官方 SDK 在同一合成故障中只发一次 POST。原缺陷编号保持 21 项，详见[下游验收](stage-06/ACCEPTANCE.md)。

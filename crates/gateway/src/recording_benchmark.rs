@@ -12,7 +12,7 @@ fn piece(index: usize, mixed: bool) -> String {
     } else {
         "中文段落 "
     };
-    let suffix = if mixed && index % 32 == 0 {
+    let suffix = if mixed && index.is_multiple_of(32) {
         " sk-"
     } else {
         " "

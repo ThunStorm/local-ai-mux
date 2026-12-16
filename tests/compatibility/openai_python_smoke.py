@@ -75,6 +75,27 @@ for endpoint in ["chat", "responses"]:
         if health()["active_tasks"] == 0: break
         time.sleep(.2)
     assert health()["active_tasks"] == 0, f"{endpoint} disconnect did not release active task"
+
+if os.environ.get("LOCALMUX_DOWNSTREAM_SMOKE") == "1":
+    attempts = []
+    with openai.DefaultHttpxClient(
+        trust_env=False, event_hooks={"request": [lambda request: attempts.append(request.url.path)]}
+    ) as transport:
+        default_retry = OpenAI(
+            api_key=os.environ["LOCALMUX_TEST_API_KEY"],
+            base_url=os.environ["LOCALMUX_TEST_BASE_URL"],
+            http_client=transport,
+        )
+        try:
+            default_retry.chat.completions.create(
+                model="fixture/persist-fail", messages=[{"role": "user", "content": "fixture"}]
+            )
+            raise AssertionError("synthetic persistence failure must fail")
+        except openai.InternalServerError as error:
+            assert error.response.headers["x-should-retry"] == "false"
+        assert attempts == ["/v1/chat/completions"], attempts
+    print("Python official SDK default retry policy: one POST after dispatched 500")
+
 for status, code in [(429,"LMX_RATE_LIMITED"),(503,"LMX_PROVIDER_COOLDOWN")]:
     try:
         client.chat.completions.create(model="fixture/error", messages=[{"role":"user","content":"synthetic"}])

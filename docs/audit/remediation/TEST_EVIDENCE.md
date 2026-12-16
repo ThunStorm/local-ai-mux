@@ -69,3 +69,14 @@
 | ARM64 Release，三个场景各三轮，前后共 18 次 | 全部退出 0，每个有录制场景逐字核对脱敏结果 | `stage05-before.log`、`stage05-after.log`、[指标](stage-05/ACCEPTANCE.md) |
 | Release 后缀与 Debug 调用记录、Gateway、Storage、Telemetry | Release 1 通过，Debug 45 通过、默认忽略基准 1 项 | `stage05-regression.log` |
 | Storage 追加持久化后重开恢复测试 | 退出 0，14 通过 | `stage05-storage-recovery.log` |
+
+## Stage 06 / WP10a
+
+| 命令或专项 | 结果 | 日志 |
+|---|---|---|
+| `bash scripts/verify.sh` | 退出 0，Rust 175 通过、3 忽略，前端 15 通过，前端类型/构建和仓库检查通过 | `stage06-verify.log` |
+| 工作区严格 Clippy，并开启 compat-harness 复验 | 两次退出 0 | `stage06-clippy.log` |
+| `LOCALMUX_DOWNSTREAM_SMOKE=1 LOCALMUX_TEST_PORT=18330 bash scripts/sdk-smoke.sh` | Python 与 TS 各 25 通过，各加一项默认配置仅发一次的重试回归 | `stage06-sdk.log` |
+| 部署语法和 13 项隔离脚本回归 | 退出 0 | `stage06-deploy.log` |
+| App 处理函数模拟 IPC 回放 | 批量汇总、MiMo 同路径、过时短测、失效提示通过 | `stage06-inventory.log` |
+| 下游当前客户端合成合同，端口 18331 | 退出 1，5 通过，持久化 500 重试用例失败；实际响应头两次均为 false | `stage06-downstream.log` |

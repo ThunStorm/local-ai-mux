@@ -8,6 +8,11 @@ async fn main() -> anyhow::Result<()> {
         anyhow::bail!("Only synthetic test keys are accepted");
     }
     let port: u16 = std::env::var("LOCALMUX_TEST_PORT")?.parse()?;
+    anyhow::ensure!(
+        port >= 1024 && port != localmux_gateway::DEFAULT_PORT,
+        "Use an isolated synthetic test port"
+    );
+    let downstream = std::env::var("LOCALMUX_DOWNSTREAM_SMOKE").as_deref() == Ok("1");
     let pool = localmux_storage::open_memory().await?;
     let hash = format!("{:x}", Sha256::digest(key.as_bytes()));
     localmux_storage::insert_api_key(
@@ -21,20 +26,53 @@ async fn main() -> anyhow::Result<()> {
         ],
     )
     .await?;
+    if downstream {
+        let revoked_key = format!("{key}_revoked");
+        let revoked_hash = format!("{:x}", Sha256::digest(revoked_key.as_bytes()));
+        localmux_storage::insert_api_key(
+            &pool,
+            "revoked-fixture",
+            &revoked_hash,
+            &["chat:invoke".into()],
+        )
+        .await?;
+        localmux_storage::revoke_api_key(&pool, "revoked-fixture").await?;
+        sqlx::query(
+            "CREATE TRIGGER refuse_fixture_finish BEFORE UPDATE ON call_records
+            WHEN OLD.requested_model='fixture/persist-fail' AND NEW.status='completed'
+            BEGIN SELECT RAISE(ABORT, 'synthetic persistence failure'); END",
+        )
+        .execute(&pool)
+        .await?;
+    }
     let state = GatewayState::mock(pool);
     state
-        .register(std::sync::Arc::new(ReliabilityFixture))
+        .register(std::sync::Arc::new(ReliabilityFixture {
+            id: "fixture",
+            downstream,
+        }))
         .await;
+    if downstream {
+        state
+            .register(std::sync::Arc::new(ReliabilityFixture {
+                id: "timeout-fixture",
+                downstream,
+            }))
+            .await;
+    }
     serve(state, port).await?;
     Ok(())
 }
 
 // Only compiled in the synthetic harness; never registered by the desktop app.
-struct ReliabilityFixture;
+struct ReliabilityFixture {
+    id: &'static str,
+    downstream: bool,
+}
 #[async_trait::async_trait]
 impl localmux_adapter_sdk::Adapter for ReliabilityFixture {
     fn id(&self) -> &'static str {
-        "fixture"
+        self.id
     }
     fn kind(&self) -> localmux_domain::AdapterKind {
         localmux_domain::AdapterKind::Mock
@@ -45,11 +83,23 @@ impl localmux_adapter_sdk::Adapter for ReliabilityFixture {
     async fn list_models(
         &self,
     ) -> Result<Vec<localmux_domain::ModelDescriptor>, localmux_adapter_sdk::AdapterError> {
-        Ok(["length", "cancel", "wait", "error"]
-            .into_iter()
+        let names = match (self.id, self.downstream) {
+            ("timeout-fixture", _) => &["one"][..],
+            (_, true) => &[
+                "length",
+                "cancel",
+                "wait",
+                "error",
+                "extract",
+                "persist-fail",
+            ],
+            (_, false) => &["length", "cancel", "wait", "error"],
+        };
+        Ok(names
+            .iter()
             .map(|name| localmux_domain::ModelDescriptor {
-                id: format!("fixture/{name}"),
-                provider_id: "fixture".into(),
+                id: format!("{}/{name}", self.id),
+                provider_id: self.id.into(),
                 connection_id: None,
                 cost_mode: localmux_domain::CostMode::Unknown,
                 supports_streaming: true,
@@ -68,8 +118,19 @@ impl localmux_adapter_sdk::Adapter for ReliabilityFixture {
         if request.model == "fixture/wait" {
             std::future::pending::<()>().await;
         }
+        if self.id == "timeout-fixture" {
+            return Err(localmux_adapter_sdk::AdapterError::TimeoutAt {
+                layer: localmux_adapter_sdk::TimeoutLayer::ProviderHttp,
+                limit: std::time::Duration::from_secs(120),
+            });
+        }
+        let text = if request.model == "fixture/extract" {
+            r#"{"places":[{"name":"Synthetic Market","evidence_ids":["segment-1"]}]}"#
+        } else {
+            "fixture-text"
+        };
         Ok(localmux_adapter_sdk::NormalizedResponse {
-            text: "fixture-text".into(),
+            text: text.into(),
             provider_session_id: None,
             metadata: fixture_metadata(&request.model),
         })
@@ -105,10 +166,10 @@ impl localmux_adapter_sdk::Adapter for ReliabilityFixture {
 fn fixture_metadata(model: &str) -> localmux_adapter_sdk::ResponseMetadata {
     use localmux_adapter_sdk::{FinishReason, ResponseMetadata, TokenUsage};
     ResponseMetadata {
-        finish_reason: if model == "fixture/cancel" {
-            FinishReason::Cancelled
-        } else {
-            FinishReason::Length
+        finish_reason: match model {
+            "fixture/cancel" => FinishReason::Cancelled,
+            "fixture/extract" | "fixture/persist-fail" => FinishReason::Stop,
+            _ => FinishReason::Length,
         },
         finish_source: Some("provider_reported".into()),
         actual_model: Some("synthetic-upstream".into()),

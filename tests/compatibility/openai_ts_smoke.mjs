@@ -71,6 +71,20 @@ for(const endpoint of ['chat','responses']){
  for(let i=0;i<100 && (await health()).active_tasks!==0;i++)await new Promise(resolve=>setTimeout(resolve,200));
  assert.equal((await health()).active_tasks,0);
 }
+if (process.env.LOCALMUX_DOWNSTREAM_SMOKE === "1") {
+  let attempts = 0;
+  const defaultRetry = new OpenAI({
+    apiKey: process.env.LOCALMUX_TEST_API_KEY,
+    baseURL: process.env.LOCALMUX_TEST_BASE_URL,
+    fetch: (...args) => { attempts++; return fetch(...args); },
+  });
+  await assert.rejects(
+    defaultRetry.chat.completions.create({ model: "fixture/persist-fail", messages: [{ role: "user", content: "fixture" }] }),
+    error => error.status === 500 && error.headers.get("x-should-retry") === "false",
+  );
+  assert.equal(attempts, 1);
+  console.log("TypeScript official SDK default retry policy: one POST after dispatched 500");
+}
 for(const [status,code] of [[429,'LMX_RATE_LIMITED'],[503,'LMX_PROVIDER_COOLDOWN']]){
  try { await strict.chat.completions.create({model:'fixture/error',messages:[{role:'user',content:'synthetic'}]});assert.fail('fixture error must fail'); }
  catch(error){assert.equal(error.status,status);assert.equal(error.error.code,code);assert.equal(error.headers.get('x-request-id'),error.error.request_id);}
