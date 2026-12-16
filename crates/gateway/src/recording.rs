@@ -65,17 +65,28 @@ impl Call {
             self.budget.metrics.lock().unwrap().body_recording_enabled = Some(false);
             return Ok(());
         };
-        let id = record.lock().unwrap().id.clone();
-        let generation =
-            localmux_storage::start_content(&self.pool, &id, &redact_value(messages).to_string())
-                .await?;
-        self.budget.metrics.lock().unwrap().body_recording_enabled = Some(generation.is_some());
+        let generation = self
+            .budget
+            .recording_generation
+            .map_err(|_| anyhow::anyhow!("Recording settings unavailable"))?;
+        let mut started = false;
         if let Some(generation) = generation {
-            *self.capture.lock().await = Some(ContentCapture {
+            let id = record.lock().unwrap().id.clone();
+            started = localmux_storage::start_content(
+                &self.pool,
+                &id,
                 generation,
-                raw_answer: String::new(),
-            });
+                &redact_value(messages).to_string(),
+            )
+            .await?;
+            if started {
+                *self.capture.lock().await = Some(ContentCapture {
+                    generation,
+                    raw_answer: String::new(),
+                });
+            }
         }
+        self.budget.metrics.lock().unwrap().body_recording_enabled = Some(started);
         Ok(())
     }
     pub fn first_output(&self, delta: &str) {
@@ -535,12 +546,52 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn enabling_after_metadata_insert_does_not_capture_the_old_request() {
+        let pool = localmux_storage::open_memory().await.unwrap();
+        let mut budget = super::super::execution::ExecutionBudget::default();
+        budget.snapshot_recording(&pool).await;
+        let mut guard = CallGuard::start(&pool, None, "api", "chat", "mock/echo", false, true)
+            .await
+            .unwrap()
+            .with_budget(budget);
+        let records = localmux_storage::list_calls(&pool, &Default::default())
+            .await
+            .unwrap();
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        assert_eq!(record.status, "in_progress");
+        assert!(localmux_storage::call_content(&pool, &record.id)
+            .await
+            .unwrap()
+            .is_none());
+
+        localmux_storage::set_recording(&pool, true).await.unwrap();
+        guard
+            .call()
+            .request(&serde_json::json!([{"role":"user","content":"x"}]))
+            .await
+            .unwrap();
+        guard.persist().await.unwrap();
+        assert!(localmux_storage::call_content(&pool, &record.id)
+            .await
+            .unwrap()
+            .is_none());
+        let records = localmux_storage::list_calls(&pool, &Default::default())
+            .await
+            .unwrap();
+        assert_eq!(records[0].status, "cancelled");
+    }
+
+    #[tokio::test]
     async fn full_unicode_dialogue_is_not_silently_truncated() {
         let pool = localmux_storage::open_memory().await.unwrap();
         localmux_storage::set_recording(&pool, true).await.unwrap();
+        let mut budget = super::super::execution::ExecutionBudget::default();
+        budget.snapshot_recording(&pool).await;
         let mut guard = CallGuard::start(&pool, None, "api", "chat", "mock/echo", true, true)
             .await
-            .unwrap();
+            .unwrap()
+            .with_budget(budget);
         let input = "完整原文\n".repeat(5000);
         let output = "完整模型回答😀\n".repeat(8000);
         guard

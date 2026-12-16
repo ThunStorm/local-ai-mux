@@ -21,3 +21,12 @@
 | 发布检查、`cargo fmt --check`、`pnpm typecheck/test/build` | 退出 0，前端 12 通过 | `stage00-frontend.log` |
 | `LOCALMUX_TEST_PORT=18326 bash scripts/sdk-smoke.sh` | 退出 0，Python 25 通过、TypeScript 25 通过 | `stage00-sdk.log` |
 | 同 SHA ARM64 停顿录制反例 | 审计原日志显示 1 失败，确认 LOCAL-001 | 原审计 `review/sequence.log` |
+
+## Stage 01 / WP04A
+
+| 命令 | 结果 | 日志 |
+|---|---|---|
+| 两个正式录制边界用例，生产修补前 | 分别退出 101，断言均命中旧请求正文 | `stage01-before.log` |
+| `cargo test --locked -p localmux-gateway -p localmux-storage -p localmux-core -p localmux-telemetry` | 退出 0，77 通过，1 项真实 CLI 目录测试忽略 | `stage01-rust.log` |
+| `LOCALMUX_TEST_PORT=18327 bash scripts/sdk-smoke.sh` | 退出 0，两套 SDK 各 25 通过 | `stage01-sdk.log` |
+| 发布/文档链接、`cargo fmt --check`、`git diff --check` | 退出 0 | [验收](stage-01/ACCEPTANCE.md) |

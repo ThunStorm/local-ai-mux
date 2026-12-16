@@ -29,7 +29,7 @@ LocalAiMux Conversation 与 Provider 原生 session 分开存储。`conversation
 
 `call_recording_settings` 保存 enabled 与 generation；`call_contents` 按 call_id 保存 request_json、response_text、录制代次和状态，外键级联清理。输入先落库；流式每个被接受的文字 delta 在向客户端转发前以完整脱敏快照落库，正常/失败/超时/截断/过滤/取消均保留已收到的内容。完整终态仍在完成帧前提交；客户端取消的元数据补写继续异步，重启把遗留正文标为 partial。已录内容不会自动注入后续上下文或用于跨 Provider 续接。
 
-关闭在一个事务中关闭开关、递增代次并将正在录制的正文标为 stopped；所有输出写入都以 enabled、原代次及 recording 状态作原子条件。关闭提交后的增量、尚未返回的非流式结果不会继续写入；重新开启只影响新调用，不续录旧调用，已保存的输入/回答保留。调用开始时未开启的不做中途补录，旧元数据记录不回填。状态为 recording / complete / partial / stopped，反映正文捕获的范围，不代替元数据结果与上游取消保证。
+关闭在一个事务中关闭开关、递增代次并将正在录制的正文标为 stopped；Gateway 入站时固定开关许可及代次，输入落库时原子检查 enabled 和同一代次，输出写入额外检查 recording 状态。关闭提交后的增量、尚未返回的非流式结果不会继续写入；重新开启只影响新调用，不续录旧调用，已保存的输入/回答保留。调用开始时未开启的不做中途补录，旧元数据记录不回填。状态为 recording / complete / partial / stopped，反映正文捕获的范围，不代替元数据结果与上游取消保证。
 
 正文中的普通邮箱、路径、换行与 Unicode 保留；LocalAiMux Key、常见 sk- Key、Bearer 及命名 token/password/cookie 字段脱敏，覆盖跨增量的凭据与结构化/camelCase 字段。仅正文副本脱敏，实际请求和响应不被改写。认证头、凭据服务内容、客户端 metadata、供应商错误原文不进入正文；正文始终不写日志。SQLite 正文没有静态加密，数据库备份会包含已经录下的内容；关闭开关不清除历史或备份。
 

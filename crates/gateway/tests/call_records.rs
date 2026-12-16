@@ -676,28 +676,85 @@ async fn live_capture_redacts_split_credentials_and_keeps_partial_text_on_cancel
     assert!(!content.messages.to_string().contains("DO_NOT_KEEP"));
 }
 #[tokio::test]
-async fn enabling_after_a_call_starts_does_not_retroactively_capture_its_body() {
-    let (state, key) = setup().await;
-    let task =
-        tokio::spawn(router(state.clone()).oneshot(request(&key, "chat", "wait", false, true)));
-    for _ in 0..100 {
-        if state.active_tasks() > 0 {
-            break;
+async fn concurrent_requests_keep_recording_consent_from_before_body_read() {
+    for initially_enabled in [false, true] {
+        let (state, key) = setup().await;
+        localmux_storage::set_recording(&state.pool, initially_enabled)
+            .await
+            .unwrap();
+        let (body_reached, mut reached) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Barrier::new(9));
+        let mut requests = tokio::task::JoinSet::new();
+        for endpoint in ["chat", "responses"] {
+            for stream in [false, true] {
+                for store in [false, true] {
+                    let (parts, body) =
+                        request(&key, endpoint, "input", stream, store).into_parts();
+                    let body_reached = body_reached.clone();
+                    let release = release.clone();
+                    let body = Body::from_stream(async_stream::stream! {
+                        body_reached.send(()).unwrap();
+                        release.wait().await;
+                        let bytes = body.collect().await.unwrap().to_bytes();
+                        yield Ok::<_, std::convert::Infallible>(bytes);
+                    });
+                    let app = router(state.clone());
+                    requests.spawn(async move {
+                        let response = app.oneshot(Request::from_parts(parts, body)).await.unwrap();
+                        assert_eq!(response.status(), 200);
+                        response.into_body().collect().await.unwrap();
+                    });
+                }
+            }
         }
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        for _ in 0..8 {
+            tokio::time::timeout(std::time::Duration::from_secs(3), reached.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        assert!(rows(&state).await.is_empty());
+        if initially_enabled {
+            localmux_storage::set_recording(&state.pool, false)
+                .await
+                .unwrap();
+        }
+        localmux_storage::set_recording(&state.pool, true)
+            .await
+            .unwrap();
+        release.wait().await;
+        while let Some(result) = requests.join_next().await {
+            result.unwrap();
+        }
+        let records = rows(&state).await;
+        assert_eq!(records.len(), 4, "store:false must not create call records");
+        for record in records {
+            assert_eq!(record.status, "completed");
+            assert!(
+                localmux_storage::call_content(&state.pool, &record.id)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "old consent for {}/{}, initially enabled: {initially_enabled}",
+                record.endpoint,
+                record.streamed
+            );
+        }
+
+        let response = router(state.clone())
+            .oneshot(request(&key, "chat", "new input", false, true))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let record = rows(&state).await.remove(0);
+        let content = localmux_storage::call_content(&state.pool, &record.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(content.state, "complete");
+        assert_eq!(content.messages[0]["content"], "new input");
+        assert_eq!(content.answer, "ANSWER_PRIVATE_SENTINEL");
     }
-    assert_eq!(state.active_tasks(), 1);
-    localmux_storage::set_recording(&state.pool, true)
-        .await
-        .unwrap();
-    let id = rows(&state).await[0].id.clone();
-    task.abort();
-    let _ = task.await;
-    wait_terminal(&state, "cancelled").await;
-    assert!(localmux_storage::call_content(&state.pool, &id)
-        .await
-        .unwrap()
-        .is_none());
 }
 
 #[tokio::test]

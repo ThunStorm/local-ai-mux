@@ -433,8 +433,9 @@ impl GatewayState {
             .is_some_and(|record| record.id == id))
     }
     pub async fn verify_reported_model(&self, model: &str) -> Result<(), AdapterError> {
-        let budget = execution::ExecutionBudget::with_cli_idle(self.cli_idle_timeout_seconds());
+        let mut budget = execution::ExecutionBudget::with_cli_idle(self.cli_idle_timeout_seconds());
         let _run = self.begin_run();
+        budget.snapshot_recording(&self.pool).await;
         let mut guard = recording::CallGuard::start(
             &self.pool,
             None,

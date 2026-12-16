@@ -10,6 +10,7 @@ pub(crate) struct ExecutionBudget {
     pub cli_idle_timeout: std::time::Duration,
     pub deadline: Instant,
     pub request_id: String,
+    pub recording_generation: Result<Option<i64>, ()>,
     pub response_id: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     pub response_sequence: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub metrics: std::sync::Arc<std::sync::Mutex<localmux_storage::CallDiagnostics>>,
@@ -22,6 +23,7 @@ impl Default for ExecutionBudget {
             cli_idle_timeout: super::STREAM_IDLE_TIMEOUT,
             deadline: accepted + super::REQUEST_TIMEOUT,
             request_id: format!("req_{}", uuid::Uuid::new_v4().simple()),
+            recording_generation: Ok(None),
             response_id: Default::default(),
             response_sequence: Default::default(),
             metrics: std::sync::Arc::new(std::sync::Mutex::new(
@@ -43,6 +45,13 @@ impl ExecutionBudget {
         value.metrics.lock().unwrap().cli_idle_timeout_seconds = Some(seconds);
         value
     }
+    pub async fn snapshot_recording(&mut self, pool: &sqlx::SqlitePool) {
+        self.recording_generation = localmux_storage::recording_setting(pool)
+            .await
+            .map(|setting| setting.enabled.then_some(setting.generation))
+            .map_err(|_| ());
+    }
+
     pub fn record_timeout(&self, kind: &localmux_adapter_sdk::AdapterError) {
         if let Some(fields) = super::timeout_fields(kind) {
             let mut m = self.metrics.lock().unwrap();
@@ -141,11 +150,18 @@ pub(crate) async fn admit(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let budget = ExecutionBudget::with_cli_idle(state.cli_idle_timeout_seconds());
+    let mut budget = ExecutionBudget::with_cli_idle(state.cli_idle_timeout_seconds());
     let responses = request.uri().path() == "/v1/responses";
     let run = (request.method() == axum::http::Method::POST).then(|| state.begin_run());
-    request.extensions_mut().insert(budget.clone());
-    let mut response = match tokio::time::timeout_at(budget.deadline, next.run(request)).await {
+    let mut response = match tokio::time::timeout_at(budget.deadline, async {
+        if run.is_some() && (responses || request.uri().path() == "/v1/chat/completions") {
+            budget.snapshot_recording(&state.pool).await;
+        }
+        request.extensions_mut().insert(budget.clone());
+        next.run(request).await
+    })
+    .await
+    {
         Ok(response) => response,
         Err(_) => budget.timeout_response(),
     };

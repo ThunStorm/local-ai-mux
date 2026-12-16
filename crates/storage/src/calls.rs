@@ -430,10 +430,11 @@ pub async fn set_recording(pool: &SqlitePool, enabled: bool) -> anyhow::Result<R
 pub async fn start_content(
     pool: &SqlitePool,
     id: &str,
+    generation: i64,
     request_json: &str,
-) -> anyhow::Result<Option<i64>> {
-    Ok(sqlx::query_scalar("INSERT INTO call_contents (call_id,recording_generation,request_json,state) SELECT ?,generation,?,'recording' FROM call_recording_settings WHERE id=1 AND enabled=1 ON CONFLICT(call_id) DO NOTHING RETURNING recording_generation")
-        .bind(id).bind(request_json).fetch_optional(pool).await?)
+) -> anyhow::Result<bool> {
+    Ok(sqlx::query("INSERT INTO call_contents (call_id,recording_generation,request_json,state) SELECT ?,generation,?,'recording' FROM call_recording_settings WHERE id=1 AND enabled=1 AND generation=? ON CONFLICT(call_id) DO NOTHING")
+        .bind(id).bind(request_json).bind(generation).execute(pool).await?.rows_affected()==1)
 }
 pub async fn update_content(
     pool: &SqlitePool,
@@ -485,19 +486,22 @@ mod content_tests {
             ..Default::default()
         };
         start_call(&pool, &record).await.unwrap();
-        assert!(start_content(&pool, &record.id, "[]")
+        let disabled = recording_setting(&pool).await.unwrap();
+        assert!(!start_content(&pool, &record.id, disabled.generation, "[]")
             .await
-            .unwrap()
-            .is_none());
-        set_recording(&pool, true).await.unwrap();
-        let generation = start_content(
+            .unwrap());
+        let generation = set_recording(&pool, true).await.unwrap().generation;
+        assert!(!start_content(&pool, &record.id, disabled.generation, "[]")
+            .await
+            .unwrap());
+        assert!(start_content(
             &pool,
             &record.id,
-            "[{\"role\":\"user\",\"content\":\"原始输入\"}]",
+            generation,
+            r#"[{"role":"user","content":"原始输入"}]"#,
         )
         .await
-        .unwrap()
-        .unwrap();
+        .unwrap());
         assert!(update_content(&pool, &record.id, generation, "部分文字")
             .await
             .unwrap());
