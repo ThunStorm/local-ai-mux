@@ -70,3 +70,5 @@ API 页「调用限时」可保存 `cli_idle_timeout_seconds`，整数 30–600 
 非流式错误、Chat SSE、Responses failed 保留 `LMX_PROCESS_TIMEOUT`，兼容新增 `timeout_layer`、`timeout_limit_ms`、`reason_code` 与 `limiting_layer`；HTTP 200 之后仍通过错误帧报告。新 call_records.diagnostics 同源保存触发层、限值与本次 CLI 设置；旧行/旧 JSON 缺键保持未知，不回填。`store:false` 仍不保存。没有变更自动重试、路由或权限。
 
 其他限制独立存在：Agent 队列 30 秒为本机忙 429；HTTP Adapter 请求总限时 120 秒；桌面试对话客户端总限时 120 秒，外部客户端可更早断开。CLI 配置不延长这些限制，Gateway 仅观察到断开时记取消，不能据此反推客户端计时器或远端执行/计费状态。各计时器以单调时间运行，同刻到期时记录本机实际观察的触发层。
+
+SSE 在报告完整结果前提交调用终态和符合条件的 Responses 映射。若已完成生成且本地结果已就绪，随后投递超时使用 `LMX_DELIVERY_TIMEOUT`；响应失败事件附带生成、持久化和投递观测。持久化失败使用协议失败帧。已交付的协议终态之后不再附加新的超时终态。参见[客户端投递与本机持久化](ERROR_MODEL.md#客户端投递与本机持久化)。

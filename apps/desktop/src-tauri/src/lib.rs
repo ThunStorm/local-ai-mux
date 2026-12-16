@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, LazyLock,
     },
 };
@@ -30,6 +30,8 @@ use tokio::sync::Mutex;
 struct GatewayControl {
     state: localmux_gateway::GatewayState,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    gateway_revision: AtomicU64,
+    gateway_changed: tokio::sync::Notify,
     mimocode: Mutex<Option<MimoCodeSession>>,
     default_key: default_key::DefaultKey,
     close_to_tray: AtomicBool,
@@ -40,7 +42,7 @@ struct MimoCodeSession {
     executable: String,
     adapter: Arc<dyn Adapter>,
     generation: localmux_gateway::ConnectionGeneration,
-    _child: tokio::process::Child,
+    _child: localmux_adapter_sdk::process::OwnedChild,
     _dir: tempfile::TempDir,
     token_id: String,
 }
@@ -558,14 +560,14 @@ async fn connect_mimocode(
         return Err("请选择已扫描到的 MiMo Code CLI".into());
     }
     let dir = tempfile::tempdir().map_err(|_| "无法创建 MiMo Code 临时目录")?;
-    let mut child = tokio::process::Command::new(&executable)
+    let mut command = tokio::process::Command::new(&executable);
+    command
         .args(["serve", "--pure", "--hostname", "127.0.0.1", "--port", "0"])
         .current_dir(dir.path())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
+        .stderr(Stdio::null());
+    let mut child = localmux_adapter_sdk::process::OwnedChild::spawn(command)
         .map_err(|_| "无法启动 MiMo Code 本机服务")?;
     let mut broad = None;
     for _ in 0..20 {
@@ -761,12 +763,13 @@ async fn quota_snapshots(
     {
         connections.retain(|(id, _)| id != "mimo");
     }
-    Ok(connections
-        .into_iter()
-        .map(|(id, _)| {
+    let mut snapshots = Vec::new();
+    for (id, _) in connections {
+        snapshots.push(
             control
                 .state
                 .quota_snapshot(&id)
+                .await
                 .filter(|snapshot| snapshot.observed_at <= now && now - snapshot.observed_at <= 600)
                 .unwrap_or(localmux_quota::QuotaSnapshot {
                     connection_id: id,
@@ -776,18 +779,17 @@ async fn quota_snapshots(
                     reset_at: None,
                     source: localmux_quota::QuotaSource::Unknown,
                     observed_at: 0,
-                })
-        })
-        .collect())
+                }),
+        );
+    }
+    Ok(snapshots)
 }
 
 #[tauri::command]
 async fn quota_buckets(
     control: tauri::State<'_, GatewayControl>,
 ) -> Result<Vec<localmux_quota::QuotaBucket>, String> {
-    localmux_storage::load_quota_buckets(&control.state.pool)
-        .await
-        .map_err(|error| error.to_string())
+    Ok(control.state.quota_buckets().await)
 }
 
 #[tauri::command]
@@ -873,48 +875,67 @@ async fn session_events(
 
 #[tauri::command]
 async fn gateway_start(control: tauri::State<'_, GatewayControl>) -> Result<(), String> {
-    start_gateway(&control).await
-}
-async fn start_gateway(control: &GatewayControl) -> Result<(), String> {
-    let mut task = control.task.lock().await;
-    if task.as_ref().is_some_and(|task| !task.is_finished()) {
-        return Ok(());
-    }
-    let listener = tokio::net::TcpListener::bind((
-        std::net::Ipv4Addr::LOCALHOST,
-        localmux_gateway::DEFAULT_PORT,
-    ))
-    .await
-    .map_err(|error| error.to_string())?;
-    ensure_default_api_key(control).await?;
-    let state = control.state.clone();
-    *task = Some(tokio::spawn(async move {
-        if let Err(error) = localmux_gateway::serve_on(listener, state).await {
-            tracing::error!(%error, "gateway stopped unexpectedly");
-        }
-    }));
-    Ok(())
+    set_gateway(&control, Some(true)).await
 }
 
 #[tauri::command]
 async fn gateway_stop(control: tauri::State<'_, GatewayControl>) -> Result<(), String> {
-    stop_gateway(&control).await
+    set_gateway(&control, Some(false)).await
 }
-async fn stop_gateway(control: &GatewayControl) -> Result<(), String> {
-    if let Some(task) = control.task.lock().await.take() {
-        task.abort();
+
+async fn set_gateway(control: &GatewayControl, desired: Option<bool>) -> Result<(), String> {
+    let mut task = control.task.lock().await;
+    let running = task.as_ref().is_some_and(|task| !task.is_finished());
+    let enabled = desired.unwrap_or(!running);
+    if running == enabled {
+        return Ok(());
     }
+    if enabled {
+        let listener = tokio::net::TcpListener::bind((
+            std::net::Ipv4Addr::LOCALHOST,
+            localmux_gateway::DEFAULT_PORT,
+        ))
+        .await
+        .map_err(|error| error.to_string())?;
+        ensure_default_api_key(control).await?;
+        let state = control.state.clone();
+        *task = Some(tokio::spawn(async move {
+            if let Err(error) = localmux_gateway::serve_on(listener, state).await {
+                tracing::error!(%error, "gateway stopped unexpectedly");
+            }
+        }));
+    } else if let Some(task) = task.take() {
+        task.abort();
+        let _ = task.await;
+    }
+    control.gateway_changed.notify_one();
     Ok(())
+}
+
+#[derive(Clone, Copy, serde::Serialize)]
+struct GatewayRuntimeStatus {
+    running: bool,
+    revision: u64,
+}
+
+async fn gateway_snapshot(control: &GatewayControl) -> GatewayRuntimeStatus {
+    let task = control.task.lock().await;
+    GatewayRuntimeStatus {
+        running: task.as_ref().is_some_and(|task| !task.is_finished()),
+        revision: control.gateway_revision.fetch_add(1, Ordering::Relaxed) + 1,
+    }
+}
+
+#[tauri::command]
+async fn gateway_runtime_status(
+    control: tauri::State<'_, GatewayControl>,
+) -> Result<GatewayRuntimeStatus, String> {
+    Ok(gateway_snapshot(&control).await)
 }
 
 #[tauri::command]
 async fn gateway_status(control: tauri::State<'_, GatewayControl>) -> Result<bool, String> {
-    Ok(control
-        .task
-        .lock()
-        .await
-        .as_ref()
-        .is_some_and(|task| !task.is_finished()))
+    Ok(gateway_snapshot(&control).await.running)
 }
 
 async fn default_key_material(
@@ -1284,11 +1305,6 @@ pub fn run() {
                     Err(error) => tracing::warn!(%error, "stored route policy ignored"),
                 }
             }
-            for snapshot in
-                tauri::async_runtime::block_on(localmux_storage::load_quota_snapshots(&pool))?
-            {
-                state.restore_quota_snapshot(snapshot);
-            }
             for (id, path) in
                 tauri::async_runtime::block_on(localmux_storage::saved_connections(&pool))?
             {
@@ -1309,6 +1325,8 @@ pub fn run() {
             app.manage(GatewayControl {
                 state: state.clone(),
                 task: Mutex::new(None),
+                gateway_revision: AtomicU64::new(0),
+                gateway_changed: tokio::sync::Notify::new(),
                 mimocode: Mutex::new(None),
                 default_key: default_key::DefaultKey::new(state.clone(), persistent_local_key_store(&key_dir)),
                 playground: playground::Control::default(),
@@ -1336,9 +1354,7 @@ pub fn run() {
                     "open" => { let _ = show_main_window(handle); },
                     "toggle" => { let handle = handle.clone(); tauri::async_runtime::spawn(async move {
                         let control = handle.state::<GatewayControl>();
-                        let active = control.task.lock().await.as_ref().is_some_and(|task| !task.is_finished());
-                        let result = if active { stop_gateway(&control).await } else { start_gateway(&control).await };
-                        if let Err(error) = result { tracing::warn!(message = %localmux_telemetry::redact(&error), "tray API toggle failed"); }
+                        if let Err(error) = set_gateway(&control, None).await { tracing::warn!(message = %localmux_telemetry::redact(&error), "tray API toggle failed"); }
                     }); },
                     "copy_url" => { let _ = handle.clipboard().write_text(format!("http://127.0.0.1:{}/v1", localmux_gateway::DEFAULT_PORT)); },
                     "quit" => handle.exit(0),
@@ -1350,9 +1366,15 @@ pub fn run() {
                 let mut icon_style = None;
                 #[cfg(not(target_os = "macos"))]
                 let _ = tray;
+                let mut reported_running = None;
                 loop {
                     let control = tray_app.state::<GatewayControl>();
-                    let running = control.task.lock().await.as_ref().is_some_and(|task| !task.is_finished());
+                    let snapshot = gateway_snapshot(&control).await;
+                    let running = snapshot.running;
+                    if reported_running != Some(running) {
+                        let _ = tray_app.emit("gateway-runtime-status", snapshot);
+                        reported_running = Some(running);
+                    }
                     #[cfg(target_os = "macos")]
                     {
                         if icon_style != Some(running) && tray.set_icon_with_as_template(Some(tray_icon::icon(running, [255; 3])), !running).is_ok() {
@@ -1363,7 +1385,10 @@ pub fn run() {
                     let _ = toggle.set_text(if running { "停止 API" } else { "启动 API" });
                     let _ = tasks.set_text(format!("运行任务：{}", control.state.active_tasks()));
                     let _ = warnings.set_text(format!("警告：{}", control.state.warning_count()));
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    tokio::select! {
+                        _ = control.gateway_changed.notified() => {},
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {},
+                    }
                 }
             });
             tauri::async_runtime::spawn(async move {
@@ -1410,6 +1435,7 @@ pub fn run() {
             gateway_start,
             gateway_stop,
             gateway_status,
+            gateway_runtime_status,
             gateway_base_url,
             autostart_status,
             autostart_set,

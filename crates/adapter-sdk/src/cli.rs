@@ -483,6 +483,26 @@ mod reliability_tests {
     }
     #[cfg(unix)]
     #[tokio::test]
+    async fn waiting_for_exited_leader_cleans_its_remaining_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let child_file = dir.path().join("child");
+        let mut command = Command::new("/bin/sh");
+        command.env("LOCALMUX_FIXTURE_CHILD", &child_file).args([
+            "-c",
+            r#"sleep 10 & echo $! > "$LOCALMUX_FIXTURE_CHILD"; exit 7"#,
+        ]);
+        let mut child = crate::process::OwnedChild::spawn(command).unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(2), child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.code(), Some(7));
+        let descendant = std::fs::read_to_string(child_file).unwrap();
+        stopped(descendant.trim()).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn timeout_spawn_and_malformed_failures_release_owned_processes_without_retries() {
         let output = command_output(
             Command::new("/bin/sh"),

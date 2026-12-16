@@ -82,7 +82,7 @@ export default function ApplicationInventory({ runtimeStatuses = {}, application
     headingStatus = zh ? `已完成 ${batch.completed}/${batch.total} · 通过 ${batch.passed} · 失败 ${failed} · 跳过 ${batch.skipped}`
       : `Checked ${batch.completed}/${batch.total} · ${batch.passed} passed · ${failed} failed · ${batch.skipped} skipped`;
   }
-  if (refreshFailed) headingStatus += zh ? " · 路由或额度刷新失败" : " · Routing or quota refresh failed";
+  if (refreshFailed) headingStatus += zh ? " · 运行状态、路由或额度刷新失败" : " · Runtime, routing or quota refresh failed";
 
   return <section className="inventory">
     <header className="page-heading inventory-heading">

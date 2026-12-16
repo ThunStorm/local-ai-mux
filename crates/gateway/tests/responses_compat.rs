@@ -152,19 +152,27 @@ async fn responses_chain_uses_native_session_and_rejects_stale_branch() {
     sqlx::query("CREATE TRIGGER reject_terminal BEFORE UPDATE OF status ON call_records WHEN NEW.status='completed' BEGIN SELECT RAISE(ABORT, 'fixture failure'); END").execute(&pool).await.unwrap();
     let count = || sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM responses").fetch_one(&pool);
     let before = count().await.unwrap();
-    assert_eq!(
-        app.clone()
-            .oneshot(send("failed", None, false))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::INTERNAL_SERVER_ERROR
-    );
+    let failure = app
+        .clone()
+        .oneshot(send("failed", None, false))
+        .await
+        .unwrap();
+    assert_eq!(failure.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(failure.headers()["x-should-retry"], "false");
     let failed_stream = app
         .oneshot(send("failed stream", None, true))
         .await
         .unwrap();
-    assert!(failed_stream.into_body().collect().await.is_err());
+    let wire = failed_stream
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    let wire = String::from_utf8_lossy(&wire);
+    assert_eq!(wire.matches("event: response.failed").count(), 1);
+    assert!(wire.contains(r#""persistence_state":"failed""#));
+    assert!(!wire.contains("event: response.completed"));
     assert_eq!(count().await.unwrap(), before);
     pool.close().await;
     std::fs::remove_file(path).ok();

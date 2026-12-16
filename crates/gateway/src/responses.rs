@@ -116,6 +116,13 @@ async fn context(
                 "Upstream model does not support resume",
             )));
         }
+        if !target.connection.owns_response(&mapping.id, previous_id) {
+            return Err(Box::new(error(
+                StatusCode::CONFLICT,
+                "LMX_SESSION_RESUME_FAILED",
+                "Previous response belongs to an unavailable connection instance",
+            )));
+        }
         return Ok(Context {
             target,
             conversation_id: mapping.id,
@@ -335,6 +342,7 @@ async fn create_inner(
         return *response;
     }
     super::mark_dispatch(&mut permit);
+    call.budget().mark_dispatched();
     call.hold_permit(permit);
     let adapter_run = state.begin_adapter(&context.target.connection);
     let adapter_timer = call.budget().measure(super::execution::Phase::Adapter);
@@ -411,7 +419,7 @@ async fn create_inner(
                         yield Ok(event("response.output_text.delta", json!({"type":"response.output_text.delta","sequence_number":call.budget().next_sequence(),"item_id":message_id,"output_index":0,"content_index":0,"delta":delta})));
                                 },
                     Ok(StreamEvent::Usage(usage)) if !completed => { result.usage = usage.validated(); call.metadata(&result); },
-                    Ok(StreamEvent::Completed(mut reported)) if !completed => { reported = reported.validated(); reported.usage = reported.usage.or(result.usage.take()); result = reported; call.metadata(&result); completed = true; },
+                    Ok(StreamEvent::Completed(mut reported)) if !completed => { call.budget().generation_finished(); reported = reported.validated(); reported.usage = reported.usage.or(result.usage.take()); result = reported; call.metadata(&result); completed = true; },
                     Ok(_) => { failure = Some("LMX_INVALID_RESPONSE"); break; },
                     Err(kind) => {
                         call.budget().record_timeout(&kind);
@@ -429,7 +437,7 @@ async fn create_inner(
             }
             let native_id = session.provider_session_id.lock().await.clone().or(context.provider_session_id);
             if store && !matches!(result.finish_reason, FinishReason::Length | FinishReason::Cancelled | FinishReason::ContentFilter) {
-                call.stage_mapping(localmux_storage::NewResponseMapping { owner_key_id: owner_key_id.clone(), conversation_id: context.conversation_id.clone(), response_id: response_id.clone(), model_id: context.target.descriptor.id.clone(), adapter_id: context.target.connection.id().into(), provider_session_id: native_id, previous_response_id: previous.clone(), created_at: created });
+                call.stage_mapping(localmux_storage::NewResponseMapping { owner_key_id: owner_key_id.clone(), conversation_id: context.conversation_id.clone(), response_id: response_id.clone(), model_id: context.target.descriptor.id.clone(), adapter_id: context.target.connection.id().into(), provider_session_id: native_id, previous_response_id: previous.clone(), created_at: created }, &context.target.connection);
             }
             call.result(&result);
             yield Ok(event("response.output_text.done", json!({"type":"response.output_text.done","sequence_number":call.budget().next_sequence(),"item_id":message_id,"output_index":0,"content_index":0,"text":text})));
@@ -474,6 +482,7 @@ async fn create_inner(
             return adapter_error(kind);
         }
     };
+    call.budget().generation_finished();
     if result.text.len() > 8 * 1024 * 1024 {
         return adapter_error(AdapterError::OutputTooLarge);
     }
@@ -490,16 +499,19 @@ async fn create_inner(
             FinishReason::Length | FinishReason::Cancelled | FinishReason::ContentFilter
         )
     {
-        call.stage_mapping(localmux_storage::NewResponseMapping {
-            owner_key_id: key.id.clone(),
-            conversation_id: context.conversation_id.clone(),
-            response_id: response_id.clone(),
-            model_id: context.target.descriptor.id.clone(),
-            adapter_id: context.target.connection.id().into(),
-            provider_session_id: native_id.map(str::to_owned),
-            previous_response_id: request.previous_response_id.clone(),
-            created_at: created,
-        });
+        call.stage_mapping(
+            localmux_storage::NewResponseMapping {
+                owner_key_id: key.id.clone(),
+                conversation_id: context.conversation_id.clone(),
+                response_id: response_id.clone(),
+                model_id: context.target.descriptor.id.clone(),
+                adapter_id: context.target.connection.id().into(),
+                provider_session_id: native_id.map(str::to_owned),
+                previous_response_id: request.previous_response_id.clone(),
+                created_at: created,
+            },
+            &context.target.connection,
+        );
     }
     if call.answer(&result.text).await.is_err() {
         return super::recording::persistence_error();

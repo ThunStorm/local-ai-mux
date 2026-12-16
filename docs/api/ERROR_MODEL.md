@@ -38,3 +38,9 @@ Qoder CLI 明确报告首包超时时，返回 504 `LMX_PROCESS_TIMEOUT`，原�
 真实视频重跑中，Qoder 内部会话记录了首包超时，但公开接口返回通用 502。此前 CLI 流式调用丢弃 stderr，无法使用该通道上可能存在的明确错误。Qoder 路径现在异步排空 stderr，仅在内存保留最近 8 KiB。若 CLI 结束失败且未产出正文，按固定首包签名识别，未知错误仍返回通用 502。空的 JSON error 字段不再中止正常结果。成功请求、重试策略与上游调用次数均沿用原路径。子进程夹具验证 stdout、stderr 与空 error 字段，真实样本能否由此获得明确归因待观察。
 
 v0.3.1 的 Chat 和 Responses 在 Gateway 等待流启动超时时，均对该连接开启 30 秒冷却。后续请求遵循现有 503 与 Retry-After 契约。
+
+## 客户端投递与本机持久化
+
+当结果已在本机完成、客户端超过投递期限时，返回 `LMX_DELIVERY_TIMEOUT`，层为 `gateway_delivery`，已提交的记录和续接映射仍有效。投递失败表示未能确认客户端收到结果。生成错误或终态写入错误在各自的阶段报告，失败帧中的 `generation_state`、`persistence_state`、`delivery_state` 和 `adapter_dispatched` 描述本机观测。`adapter_dispatched=true` 表示本机已进入 Adapter，远端是否接收或停止仍需独立证据。`upstream_dispatched=false` 仅在确认本机未派发时给出。已派发的非流错误响应携带 `x-should-retry: false`，指示兼容 SDK 跳过自动重试。已派发或状态未知时，应用也应避免自动重发生成请求。
+
+HTTP Adapter 识别自身 120 秒计时器的发送及响应读取超时，返回 `LMX_PROCESS_TIMEOUT`、层 `provider_http`。无法归因的网络错误继续使用上游不可用。

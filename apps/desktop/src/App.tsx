@@ -4,6 +4,8 @@ import CallRecords from "./CallRecords";
 import ChatPlayground from "./ChatPlayground";
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { applyGatewayStatus, RequestVersions, type GatewayRuntimeStatus } from "./requestVersions";
 import config from "../src-tauri/tauri.conf.json";
 import MacShell, { type Locale, type Theme, type View } from "./MacShell";
 import Overview from "./Overview";
@@ -62,6 +64,10 @@ function App() {
   const [authStatuses, setAuthStatuses] = useState<Record<string, AuthStatus>>({});
   const [modelTests, setModelTests] = useState<Record<string, ModelTestStatus>>({});
   const loginAttempts = useRef<Record<string, number>>({});
+  const requests = useRef(new RequestVersions()).current;
+  const gatewayRevision = useRef(-1);
+  const [runtimeRefreshFailed, setRuntimeRefreshFailed] = useState(false);
+  const [quotaRefreshFailed, setQuotaRefreshFailed] = useState(false);
   const [connectionBusy, setConnectionBusy] = useState(false);
   const [connectionVerifications, setConnectionVerifications] = useState<Record<string, ConnectionVerification>>({});
   const [verificationBatch, setVerificationBatch] = useState<VerificationBatch | null>(null);
@@ -85,30 +91,59 @@ function App() {
   const shownApplications = supportedApplications.filter(app => !hiddenAppIds.includes(app.app_id));
   const hiddenApplications = [...new Map(supportedApplications.filter(app => hiddenAppIds.includes(app.app_id)).map(app => [app.app_id, app.name])).entries()];
 
+  function receiveGatewayStatus(snapshot: GatewayRuntimeStatus) {
+    gatewayRevision.current = applyGatewayStatus(snapshot, gatewayRevision.current, setRunning);
+  }
+  function loadRuntime(active = () => true) {
+    return requests.read("runtime", () => invoke<Record<string, RuntimeStatus>>("connection_runtime_status"), value => {
+      setRuntimeStatuses(value);
+      setRuntimeRefreshFailed(false);
+    }, active);
+  }
+  function loadQuota(active = () => true) {
+    return requests.read("quota", () => invoke<QuotaBucket[]>("quota_buckets"), value => {
+      setQuotaBuckets(value);
+      setQuotaRefreshFailed(false);
+    }, active);
+  }
+  function loadRoutes(command = "routing_status", active = () => true) {
+    return requests.read("routes", () => invoke<[string, string | null][]>(command), setRouteStatus, active);
+  }
+  function changeConnection(connection: string) {
+    for (const resource of ["runtime", "quota", "routes", "connected-apps"]) requests.next(resource);
+    setModelTests(current => Object.fromEntries(Object.entries(current).filter(([model]) => !model.startsWith(`${connection}/`))));
+    return requests.next(`connection:${connection}`);
+  }
+
   useEffect(() => { localStorage.setItem("localmux.locale", locale); document.documentElement.lang = locale === "zh" ? "zh-CN" : "en"; }, [locale]);
   useEffect(() => { localStorage.setItem("localmux.theme", theme); document.documentElement.dataset.theme = theme; }, [theme]);
   useEffect(() => {
     let active = true;
     invoke<ScanReport>("scan_apps").then(value => { if (active) setReport(value); }).catch(() => { if (active) setError(copy[locale].unavailable); });
-    invoke<boolean>("gateway_status").then(value => { if (active) setRunning(value); }).catch(() => {});
+    let unlisten: (() => void) | undefined;
+    void listen<GatewayRuntimeStatus>("gateway-runtime-status", event => {
+      if (active) receiveGatewayStatus(event.payload);
+    }).then(stop => { if (active) unlisten = stop; else stop(); })
+      .catch(() => {})
+      .then(() => invoke<GatewayRuntimeStatus>("gateway_runtime_status"))
+      .then(value => { if (active) receiveGatewayStatus(value); }).catch(() => {});
     invoke<string>("gateway_base_url").then(value => { if (active) setBaseUrl(value); }).catch(() => {});
-    invoke<[string, string][]>("connected_apps").then(value => { if (active) setConnectedApps(value); }).catch(() => {});
+    void requests.read("connected-apps", () => invoke<[string, string][]>("connected_apps"), setConnectedApps, () => active).catch(() => {});
     invoke<[string, string][]>("added_apps").then(value => { if (active) setAddedApps(value); }).catch(() => {});
     invoke<RoutePolicy>("routing_get").then(value => { if (active) setPolicy(value); }).catch(() => {});
-    invoke<[string, string | null][]>("routing_status").then(value => { if (active) setRouteStatus(value); }).catch(() => {});
-    invoke<QuotaBucket[]>("quota_buckets").then(value => { if (active) setQuotaBuckets(value); }).catch(() => {});
-    const loadRuntime = () => invoke<Record<string, RuntimeStatus>>("connection_runtime_status").then(value => { if (active) setRuntimeStatuses(value); }).catch(() => { if (active) setRuntimeStatuses({}); });
-    void loadRuntime();
-    const quotaTimer = window.setInterval(() => {
-      void loadRuntime();
-      invoke<QuotaBucket[]>("quota_buckets").then(value => { if (active) setQuotaBuckets(value); }).catch(() => {});
-    }, 10_000);
+    void loadRoutes("routing_status", () => active).catch(() => {});
+    const refresh = () => {
+      void loadRuntime(() => active).catch(() => { if (active) setRuntimeRefreshFailed(true); });
+      void loadQuota(() => active).catch(() => { if (active) setQuotaRefreshFailed(true); });
+    };
+    refresh();
+    const quotaTimer = window.setInterval(refresh, 10_000);
     invoke<Conversation[]>("sessions_list").then(value => { if (active) setSessions(value); }).catch(() => {});
     invoke<boolean>("autostart_status").then(value => { if (active) setAutoStart(value); }).catch(() => {});
     invoke<boolean>("close_to_tray_status").then(value => { if (active) setCloseToTray(value); }).catch(() => {});
     invoke<boolean>("updater_available").then(value => { if (active) setUpdaterReady(value); }).catch(() => {});
     invoke<KeySummary[]>("list_api_keys").then(value => { if (active) setKeys(value); }).catch(() => {});
-    return () => { active = false; window.clearInterval(quotaTimer); };
+    return () => { active = false; unlisten?.(); window.clearInterval(quotaTimer); };
   }, []);
 
   useEffect(() => {
@@ -120,9 +155,9 @@ function App() {
       checked.add(app.app_id);
       const path = app.executable;
       setAuthStatuses(current => ({ ...current, [path]: "CHECKING" }));
-      invoke<AuthStatus>("cli_auth_status", { appId: app.app_id, executable: path })
-        .then(status => { if (active) setAuthStatuses(current => ({ ...current, [path]: status })); })
-        .catch(() => { if (active) setAuthStatuses(current => ({ ...current, [path]: "ERROR" })); });
+      void requests.read(`auth:${path}`, () => invoke<AuthStatus>("cli_auth_status", { appId: app.app_id, executable: path }),
+        status => setAuthStatuses(current => ({ ...current, [path]: status })), () => active,
+      ).catch(() => { if (active) setAuthStatuses(current => ({ ...current, [path]: "ERROR" })); });
     }
     return () => { active = false; };
   }, [view, report]);
@@ -152,8 +187,8 @@ function App() {
   async function checkCliAuth(appId: string, executable: string) {
     setAuthStatuses(current => ({ ...current, [executable]: "CHECKING" }));
     try {
-      const status = await invoke<AuthStatus>("cli_auth_status", { appId, executable });
-      setAuthStatuses(current => ({ ...current, [executable]: status }));
+      await requests.read(`auth:${executable}`, () => invoke<AuthStatus>("cli_auth_status", { appId, executable }),
+        status => setAuthStatuses(current => ({ ...current, [executable]: status })));
     } catch (cause) {
       setAuthStatuses(current => ({ ...current, [executable]: "ERROR" }));
       setError(String(cause));
@@ -161,23 +196,35 @@ function App() {
   }
   async function toggleGateway() {
     setError("");
-    try { await invoke(running ? "gateway_stop" : "gateway_start"); setRunning(await invoke<boolean>("gateway_status")); }
-    catch (cause) { setError(String(cause)); }
+    const current = requests.next("gateway-command");
+    try {
+      await invoke(running ? "gateway_stop" : "gateway_start");
+      const snapshot = await invoke<GatewayRuntimeStatus>("gateway_runtime_status");
+      if (current()) receiveGatewayStatus(snapshot);
+    }
+    catch (cause) { if (current()) setError(String(cause)); }
   }
   async function verifyConnection({ id: appId, executable }: VerificationTarget) {
     const isMimoCode = appId === "mimo";
     const connectionId = isMimoCode ? "mimocode" : appId;
+    const currentConnection = changeConnection(connectionId);
+    requests.next(`auth:${executable}`);
     setConnectionVerifications(current => ({ ...current, [appId]: { executable, status: "VERIFYING" } }));
     try {
       const models = isMimoCode
         ? await invoke<string[]>("connect_mimocode", { executable })
         : await invoke<string[]>("connect_app", { appId, executable });
+      if (!currentConnection()) return false;
+      requests.next("quota");
+      requests.next("runtime");
+      setQuotaBuckets(current => current.filter(bucket => bucket.connection_id !== connectionId));
+      setRuntimeStatuses(current => Object.fromEntries(Object.entries(current).filter(([id]) => id !== connectionId)));
       setSelectedModels(current => ({ ...current, [appId]: models }));
       if (!isMimoCode) setAuthStatuses(current => ({ ...current, [executable]: "READY" }));
-      setModelTests(current => Object.fromEntries(Object.entries(current).filter(([model]) => !model.startsWith(`${connectionId}/`))));
       setConnectedApps(current => [...current.filter(([id]) => id !== connectionId), [connectionId, executable]]);
       setConnectionVerifications(current => ({ ...current, [appId]: { executable, status: "VERIFIED" } }));
     } catch (cause) {
+      if (!currentConnection()) return false;
       const message = String(cause);
       const authRequired = message.includes("authentication required");
       let detail = message;
@@ -218,8 +265,8 @@ function App() {
         if (batch) setVerificationBatch({ ...batch, completed, passed });
       }
       if (passed) {
-        const refreshes = [invoke<[string, string | null][]>("routing_status").then(setRouteStatus)];
-        if (refreshQuota) refreshes.push(invoke<QuotaBucket[]>("quota_buckets").then(setQuotaBuckets));
+        const refreshes = [loadRoutes(), loadRuntime()];
+        if (refreshQuota) refreshes.push(loadQuota());
         const results = await Promise.allSettled(refreshes);
         setVerificationRefreshFailed(results.some(result => result.status === "rejected"));
       }
@@ -230,22 +277,26 @@ function App() {
   }
   async function loginCli(appId: string, executable: string) {
     setConnectionBusy(true); setError(""); setAuthMessage("");
+    const currentAuth = requests.next(`auth:${executable}`);
     try {
       await invoke("cli_login", { appId, executable });
+      if (!currentAuth()) return;
       setAuthStatuses(current => ({ ...current, [executable]: "LOGIN_PENDING" }));
       setAuthMessage(locale === "zh" ? "已启动官方登录，完成浏览器授权后会自动确认状态。" : "Official sign-in started. Status will be checked automatically after browser authorization.");
       const attempt = (loginAttempts.current[executable] ?? 0) + 1;
       loginAttempts.current[executable] = attempt;
       const poll = async (remaining: number) => {
-        if (loginAttempts.current[executable] !== attempt) return;
+        if (loginAttempts.current[executable] !== attempt || !currentAuth()) return;
         try {
           const status = await invoke<AuthStatus>("cli_auth_status", { appId, executable });
+          if (loginAttempts.current[executable] !== attempt || !currentAuth()) return;
           if (status === "READY") {
             setAuthStatuses(current => ({ ...current, [executable]: "READY" }));
             setAuthMessage(locale === "zh" ? "官方登录已自动确认；请点击「验证连接」读取模型目录。" : "Sign-in confirmed. Select Verify connection to read the model catalog.");
             return;
           }
         } catch { /* Retry while the vendor login flow is still pending. */ }
+        if (!currentAuth()) return;
         if (remaining > 0) window.setTimeout(() => { void poll(remaining - 1); }, 10_000);
         else {
           setAuthStatuses(current => ({ ...current, [executable]: "AUTH_REQUIRED" }));
@@ -253,35 +304,46 @@ function App() {
         }
       };
       window.setTimeout(() => { void poll(18); }, 3_000);
-    } catch (cause) { setError(String(cause)); }
+    } catch (cause) { if (currentAuth()) setError(String(cause)); }
     finally { setConnectionBusy(false); }
   }
   async function verifyAppModel(model: string) {
+    const provider = model.split("/")[0];
+    const sameConnection = requests.observe(`connection:${provider}`);
+    const sameTest = requests.next(`model:${model}`);
     setModelTests(current => ({ ...current, [model]: "VERIFYING" })); setError("");
     try {
       await invoke<number>("verify_model", { model });
-      setModelTests(current => ({ ...current, [model]: "VERIFIED" }));
+      if (sameConnection() && sameTest()) setModelTests(current => ({ ...current, [model]: "VERIFIED" }));
     } catch (cause) {
+      if (!sameConnection() || !sameTest()) return;
       setModelTests(current => ({ ...current, [model]: "FAILED" }));
       if (String(cause).includes("authentication required")) {
-        const provider = model.startsWith("mimocode/") ? "mimocode" : model.split("/")[0];
         const executable = connectedApps.find(([id]) => id === provider)?.[1];
-        if (executable && !executable.includes("credential:")) setAuthStatuses(current => ({ ...current, [executable]: "AUTH_REQUIRED" }));
+        if (executable && !executable.includes("credential:")) {
+          requests.next(`auth:${executable}`);
+          setAuthStatuses(current => ({ ...current, [executable]: "AUTH_REQUIRED" }));
+        }
       }
       setError(String(cause));
     }
   }
   async function disconnectApp(appId: string) {
+    const currentConnection = changeConnection(appId);
     setConnectionBusy(true); setError("");
     try {
       await invoke("disconnect_app", { appId });
+      if (!currentConnection()) return;
+      requests.next("runtime");
+      requests.next("quota");
+      setRuntimeStatuses(current => Object.fromEntries(Object.entries(current).filter(([id]) => id !== appId)));
+      setQuotaBuckets(current => current.filter(bucket => bucket.connection_id !== appId));
       setConnectedApps(current => current.filter(([id]) => id !== appId));
       const inventoryId = appId === "mimocode" ? "mimo" : appId;
       setSelectedModels(current => { const next = { ...current }; delete next[inventoryId]; return next; });
       setConnectionVerifications(current => { const next = { ...current }; delete next[inventoryId]; return next; });
-      setRouteStatus(await invoke<[string, string | null][]>("routing_status"));
-      setQuotaBuckets(await invoke<QuotaBucket[]>("quota_buckets"));
-    } catch (cause) { setError(String(cause)); }
+      await Promise.all([loadRoutes(), loadQuota(), loadRuntime()]);
+    } catch (cause) { if (currentConnection()) setError(String(cause)); }
     finally { setConnectionBusy(false); }
   }
   async function toggleDetectedApp(appId: string, installPath: string) {
@@ -299,15 +361,15 @@ function App() {
       const next = { ...policy, best_model: policy.best_model?.trim() || null, priority: policy.priority.filter(Boolean) };
       await invoke("routing_set", { policy: next });
       setPolicy(next);
-      setRouteStatus(await invoke<[string, string | null][]>("routing_status"));
+      await loadRoutes();
     } catch (cause) { setError(String(cause)); }
     finally { setRouteBusy(false); }
   }
   async function refreshRouting() {
     setRouteBusy(true); setError("");
     try {
-      setRouteStatus(await invoke<[string, string | null][]>("routing_refresh"));
-      setQuotaBuckets(await invoke<QuotaBucket[]>("quota_buckets"));
+      await loadRoutes("routing_refresh");
+      await loadQuota();
     } catch (cause) { setError(String(cause)); }
     finally { setRouteBusy(false); }
   }
@@ -363,7 +425,7 @@ function App() {
     {error?.view === view && <p className="alert" role="alert">{error.message}</p>}
     {view === "home" && <Overview locale={locale} applications={shownApplications} connected={connectedApps} quotaBuckets={quotaBuckets} running={running} firstRun={firstRun} onLeaveFirstRun={leaveFirstRun} onView={setView} />}
     {view === "discover" && <section className="page">
-      <ApplicationInventory runtimeStatuses={runtimeStatuses} applications={shownApplications} connected={connectedApps} added={addedApps} selectedModels={selectedModels} authStatuses={authStatuses} connectionVerifications={connectionVerifications} modelTests={modelTests} quotaBuckets={quotaBuckets} busy={connectionBusy} scanning={scanning} scanned={report !== null} scanFailed={error?.view === view} authMessage={authMessage} batch={verificationBatch} refreshFailed={verificationRefreshFailed} adding={addingApp} locale={locale} onVerify={verifyConnections} onRescan={rescan} onCheckAuth={checkCliAuth} onCliLogin={loginCli} onVerifyModel={verifyAppModel} onHide={hideApp} onDisconnect={disconnectApp} onToggleAdded={toggleDetectedApp} />
+      <ApplicationInventory runtimeStatuses={runtimeStatuses} applications={shownApplications} connected={connectedApps} added={addedApps} selectedModels={selectedModels} authStatuses={authStatuses} connectionVerifications={connectionVerifications} modelTests={modelTests} quotaBuckets={quotaBuckets} busy={connectionBusy} scanning={scanning} scanned={report !== null} scanFailed={error?.view === view} authMessage={authMessage} batch={verificationBatch} refreshFailed={verificationRefreshFailed || runtimeRefreshFailed || quotaRefreshFailed} adding={addingApp} locale={locale} onVerify={verifyConnections} onRescan={rescan} onCheckAuth={checkCliAuth} onCliLogin={loginCli} onVerifyModel={verifyAppModel} onHide={hideApp} onDisconnect={disconnectApp} onToggleAdded={toggleDetectedApp} />
       {report && <>
         {hiddenApplications.length > 0 && <details className="roots"><summary>{locale === "zh" ? `已移出列表 (${hiddenApplications.length})` : `Hidden apps (${hiddenApplications.length})`}</summary><ul>{hiddenApplications.map(([id, name]) => <li key={id}>{name} <button className="quiet" disabled={connectionBusy} onClick={() => restoreApp(id)}>{locale === "zh" ? "恢复显示" : "Restore"}</button></li>)}</ul></details>}
         {report.applications.some(app => app.app_id === "qoder" && app.detection_source !== "executable") && !report.applications.some(app => app.app_id === "qoder" && isConnectable(app)) && <p className="notice">{locale === "zh" ? "Qoder 桌面版未提供可调用 CLI。请按官方说明安装并登录 Qoder CLI，然后重新扫描。" : "Install and sign in to the official Qoder CLI, then rescan."} <a href="https://docs.qoder.com/cli/installation" target="_blank" rel="noreferrer">{locale === "zh" ? "官方安装说明" : "Official installation guide"}</a></p>}

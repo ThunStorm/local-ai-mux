@@ -3,6 +3,7 @@ use axum::{body::Body, http::Request, response::Response};
 use localmux_adapter_sdk::{Adapter, AdapterError, NormalizedRequest, NormalizedResponse};
 use localmux_domain::{AdapterKind, ChatCapabilities, CostMode, HealthStatus, ModelDescriptor};
 use localmux_gateway::{router, GatewayState};
+use localmux_quota::{QuotaBucket, QuotaSource};
 use serde_json::{json, Value};
 use std::{
     sync::{
@@ -35,6 +36,10 @@ struct Probe {
     id: &'static str,
     model: &'static str,
     kind: AdapterKind,
+    cost_mode: CostMode,
+    session: bool,
+    quota_gate: Option<Arc<Gate>>,
+    buckets: std::sync::Mutex<Vec<QuotaBucket>>,
     error_after_invocation: bool,
     health_seen: Notify,
     health_gate: Option<Arc<Gate>>,
@@ -49,6 +54,10 @@ impl Probe {
             id,
             model,
             kind: AdapterKind::Provider,
+            cost_mode: CostMode::Free,
+            session: false,
+            quota_gate: None,
+            buckets: Default::default(),
             error_after_invocation: false,
             health_seen: Notify::new(),
             health_gate: None,
@@ -84,11 +93,26 @@ impl Adapter for Probe {
             id: self.model.into(),
             provider_id: self.id.into(),
             connection_id: None,
-            cost_mode: CostMode::Free,
+            cost_mode: self.cost_mode.clone(),
             supports_streaming: true,
-            supports_session: false,
+            supports_session: self.session,
             chat: ChatCapabilities::http_text(),
         }])
+    }
+    async fn get_quotas(&self) -> Result<Vec<QuotaBucket>, AdapterError> {
+        if let Some(gate) = &self.quota_gate {
+            gate.block().await;
+        }
+        Ok(self.buckets.lock().unwrap().clone())
+    }
+    async fn resume(
+        &self,
+        request: NormalizedRequest,
+        session: &str,
+    ) -> Result<NormalizedResponse, AdapterError> {
+        assert!(self.session);
+        assert_eq!(session, "native-session");
+        self.invoke(request).await
     }
     async fn invoke(&self, _: NormalizedRequest) -> Result<NormalizedResponse, AdapterError> {
         if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
@@ -101,7 +125,7 @@ impl Adapter for Probe {
         }
         Ok(NormalizedResponse {
             text: self.model.into(),
-            provider_session_id: None,
+            provider_session_id: self.session.then(|| "native-session".to_owned()),
             metadata: Default::default(),
         })
     }
@@ -443,4 +467,136 @@ async fn slow_catalog_coalesces_without_blocking_a_ready_exact_target() {
     assert_eq!(cold.catalogs.load(Ordering::Relaxed), 1);
     assert_eq!(cold.calls.load(Ordering::Relaxed), 20);
     assert_eq!(warm.catalogs.load(Ordering::Relaxed), 1);
+}
+
+fn quota_bucket(bucket_id: &str, remaining: f64, observed_at: i64) -> QuotaBucket {
+    QuotaBucket {
+        connection_id: "quota".into(),
+        bucket_id: bucket_id.into(),
+        label: bucket_id.into(),
+        remaining: Some(remaining),
+        limit: Some(100.0),
+        unit: None,
+        reset_at: Some(observed_at + 3600),
+        source: QuotaSource::ProviderReported,
+        observed_at,
+    }
+}
+
+#[tokio::test]
+async fn quota_uses_current_instance_and_all_confirmed_windows() {
+    let (state, key) = setup().await;
+    let gate = Arc::new(Gate::default());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let old = Arc::new(Probe {
+        quota_gate: Some(gate.clone()),
+        buckets: std::sync::Mutex::new(vec![quota_bucket("day", 100.0, now)]),
+        cost_mode: CostMode::Reserve,
+        ..Probe::new("quota", "quota/one")
+    });
+    state
+        .set_route_policy(localmux_router::RoutePolicy {
+            reserve_as_free: true,
+            ..Default::default()
+        })
+        .await;
+    state.register(old).await;
+    localmux_storage::save_quota_buckets(&state.pool, "quota", &[quota_bucket("day", 99.0, now)])
+        .await
+        .unwrap();
+    assert!(state.quota_buckets().await.is_empty());
+    let pending = tokio::spawn({
+        let state = state.clone();
+        async move { state.refresh_quota_for("quota", true).await }
+    });
+    gate.wait().await;
+    let new = Arc::new(Probe {
+        buckets: std::sync::Mutex::new(vec![quota_bucket("day", 20.0, now + 3600)]),
+        cost_mode: CostMode::Reserve,
+        ..Probe::new("quota", "quota/one")
+    });
+    state.register(new.clone()).await;
+    state.refresh_quota_for("quota", true).await;
+    assert!(state.quota_buckets().await.is_empty());
+
+    *new.buckets.lock().unwrap() = vec![
+        quota_bucket("day", 20.0, now),
+        quota_bucket("hour", 0.0, now),
+    ];
+    state.refresh_quota_for("quota", true).await;
+    gate.resume.notify_one();
+    pending.await.unwrap();
+    assert_eq!(state.quota_buckets().await[0].remaining, Some(20.0));
+    assert_eq!(state.quota_buckets().await.len(), 2);
+    assert_eq!(
+        localmux_storage::load_quota_buckets(&state.pool)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        post(state.clone(), &key, APIS[0], "free").await.status(),
+        429
+    );
+
+    *new.buckets.lock().unwrap() = vec![
+        quota_bucket("day", 20.0, now),
+        quota_bucket("hour", 10.0, now),
+    ];
+    state.refresh_quota_for("quota", true).await;
+    assert_eq!(
+        post(state.clone(), &key, APIS[1], "free").await.status(),
+        200
+    );
+    new.buckets.lock().unwrap().clear();
+    state.refresh_quota_for("quota", true).await;
+    assert_eq!(state.quota_buckets().await[1].observed_at, now);
+
+    state.register(new).await;
+    assert!(state.quota_buckets().await.is_empty());
+    assert_eq!(post(state, &key, APIS[0], "free").await.status(), 429);
+}
+
+#[tokio::test]
+async fn responses_resume_requires_a_binding_to_the_same_registration() {
+    let (state, key) = setup().await;
+    let adapter = Arc::new(Probe {
+        session: true,
+        ..Probe::new("session", "session/one")
+    });
+    state.register(adapter.clone()).await;
+    let first = post(state.clone(), &key, APIS[1], "session/one").await;
+    assert_eq!(first.status(), 200);
+    let bytes = axum::body::to_bytes(first.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let first: Value = serde_json::from_slice(&bytes).unwrap();
+    let request = json!({"model":"session/one","input":"next","previous_response_id":first["id"]});
+    let second = post_body(state.clone(), &key, APIS[1], request).await;
+    assert_eq!(second.status(), 200);
+    let bytes = axum::body::to_bytes(second.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let second: Value = serde_json::from_slice(&bytes).unwrap();
+    let request =
+        json!({"model":"session/one","input":"new generation","previous_response_id":second["id"]});
+
+    state.register(adapter.clone()).await;
+    assert_eq!(
+        post_body(state.clone(), &key, APIS[1], request.clone())
+            .await
+            .status(),
+        409
+    );
+    let restarted = GatewayState::new(state.pool.clone());
+    restarted.register(adapter.clone()).await;
+    assert_eq!(
+        post_body(restarted, &key, APIS[1], request).await.status(),
+        409
+    );
+    assert_eq!(adapter.calls.load(Ordering::Relaxed), 2);
 }

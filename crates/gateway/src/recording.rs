@@ -1,5 +1,8 @@
 //! Call audit and opt-in dialogue capture, independent of provider session continuity.
-use super::{now, ResponseMetadata};
+use super::{
+    execution::{self, Persistence},
+    now, ResponseMetadata,
+};
 use axum::{body::Body, response::Response};
 use futures_util::StreamExt;
 use localmux_adapter_sdk::FinishReason;
@@ -14,9 +17,15 @@ pub(crate) struct Call {
     pool: SqlitePool,
     capture: Arc<tokio::sync::Mutex<Option<ContentCapture>>>,
     budget: super::execution::ExecutionBudget,
-    mapping: Arc<Mutex<Option<localmux_storage::NewResponseMapping>>>,
+    mapping: Arc<Mutex<Option<PendingMapping>>>,
     permit: Arc<Mutex<Option<super::AgentPermit>>>,
 }
+#[derive(Clone)]
+struct PendingMapping {
+    mapping: localmux_storage::NewResponseMapping,
+    connection: super::Connection,
+}
+
 struct ContentCapture {
     generation: i64,
     raw_answer: String,
@@ -54,8 +63,15 @@ impl Call {
     pub fn hold_permit(&self, permit: Option<super::AgentPermit>) {
         *self.permit.lock().unwrap() = permit;
     }
-    pub fn stage_mapping(&self, mapping: localmux_storage::NewResponseMapping) {
-        *self.mapping.lock().unwrap() = Some(mapping);
+    pub fn stage_mapping(
+        &self,
+        mapping: localmux_storage::NewResponseMapping,
+        connection: &super::Connection,
+    ) {
+        *self.mapping.lock().unwrap() = Some(PendingMapping {
+            mapping,
+            connection: connection.clone(),
+        });
     }
     pub fn budget(&self) -> super::execution::ExecutionBudget {
         self.budget.clone()
@@ -190,6 +206,7 @@ impl Call {
         }
     }
     pub fn result(&self, metadata: &ResponseMetadata) {
+        self.budget.response_ready();
         let metadata = metadata.clone().validated();
         if self.budget().expired() {
             self.fail("LMX_PROCESS_TIMEOUT");
@@ -340,6 +357,11 @@ impl CallGuard {
     }
     pub fn with_budget(mut self, budget: super::execution::ExecutionBudget) -> Self {
         self.start = budget.accepted;
+        budget.persistence(if self.call.record.is_some() {
+            Persistence::Pending
+        } else {
+            Persistence::Skipped
+        });
         self.call.budget = budget;
         self
     }
@@ -407,22 +429,57 @@ impl CallGuard {
             .budget()
             .measure(super::execution::Phase::Finalize);
         if let Some(record) = self.snapshot() {
-            let mapping = self.call.mapping.lock().unwrap().clone();
+            let mapping = self
+                .call
+                .mapping
+                .lock()
+                .unwrap()
+                .clone()
+                .filter(|_| record.status == "completed");
             if let Err(error) = localmux_storage::finish_call_with_mapping(
                 &self.pool,
                 &record,
-                mapping.as_ref().filter(|_| record.status == "completed"),
+                mapping.as_ref().map(|pending| &pending.mapping),
             )
             .await
             {
+                self.call.budget.persistence(Persistence::Failed);
                 self.call.fail("LMX_INTERNAL_ERROR");
                 self.call.mapping.lock().unwrap().take();
                 return Err(error);
+            }
+            self.call.budget.persistence_committed(matches!(
+                record.status.as_str(),
+                "completed" | "truncated" | "filtered" | "cancelled"
+            ));
+            if let Some(PendingMapping {
+                mapping,
+                connection,
+            }) = mapping
+            {
+                connection.remember_response(mapping);
             }
         }
         self.persisted = true;
         Ok(())
     }
+    fn persistence_failure_frame(&self) -> axum::body::Bytes {
+        let responses = self
+            .call
+            .record
+            .as_ref()
+            .is_some_and(|record| record.lock().unwrap().endpoint == "responses");
+        execution::failure_frame(
+            &self.call.budget,
+            responses,
+            serde_json::json!({
+                "type":"localmux_error","code":"LMX_INTERNAL_ERROR","error_code":"LMX_INTERNAL_ERROR",
+                "message":"Call record persistence failed", "request_id":self.call.budget.request_id
+            }),
+            false,
+        )
+    }
+
     pub async fn response(mut self, response: Response) -> Response {
         self.call.budget.metrics.lock().unwrap().http_status = Some(response.status().as_u16());
         if self.call.record.is_none() {
@@ -482,13 +539,13 @@ impl CallGuard {
                     // Persist a known terminal result before forwarding its terminal frame.
                     // SDKs may stop polling immediately after completed / [DONE].
                     if !guard.persisted && guard.call.terminal() && guard.persist().await.is_err() {
-                        yield Err(axum::Error::new(std::io::Error::other("Call record persistence failed")));
+                        yield Ok(guard.persistence_failure_frame());
                         return;
                     }
                     yield frame;
                 }
                 if !guard.persisted && guard.persist().await.is_err() {
-                    yield Err(axum::Error::new(std::io::Error::other("Call record persistence failed")));
+                    yield Ok(guard.persistence_failure_frame());
                 }
             };
             Response::from_parts(parts, Body::from_stream(stream))

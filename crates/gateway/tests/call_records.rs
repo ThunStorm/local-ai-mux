@@ -378,20 +378,51 @@ async fn terminal_is_durable_before_sdk_stops_and_write_failure_prevents_a_succe
             .unwrap();
         let mut stream = response.into_body().into_data_stream();
         let mut frames = String::new();
-        let mut failed = false;
         while let Some(chunk) = stream.next().await {
-            match chunk {
-                Ok(bytes) => frames.push_str(std::str::from_utf8(&bytes).unwrap()),
-                Err(_) => {
-                    failed = true;
-                    break;
-                }
-            }
+            frames.push_str(std::str::from_utf8(&chunk.unwrap()).unwrap());
         }
-        assert!(failed);
+        assert!(frames.contains(r#""code":"LMX_INTERNAL_ERROR""#));
+        assert!(frames.contains(r#""generation_state":"finished""#));
+        assert!(frames.contains(r#""persistence_state":"failed""#));
+        assert!(frames.contains(r#""retryable":false"#));
         assert!(!frames.contains("event: response.completed"));
         assert!(!frames.contains("[DONE]"));
     }
+}
+
+#[tokio::test]
+async fn committed_responses_report_delivery_timeout_without_rewriting_the_call() {
+    let (state, key) = setup().await;
+    let mut body = router(state.clone())
+        .oneshot(request(&key, "responses", "usage", true, true))
+        .await
+        .unwrap()
+        .into_body();
+    loop {
+        let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        if String::from_utf8_lossy(&frame).contains("event: response.output_item.done") {
+            break;
+        }
+    }
+    assert_eq!(rows(&state).await[0].status, "completed");
+    tokio::time::pause();
+    tokio::time::advance(localmux_gateway::REQUEST_TIMEOUT + std::time::Duration::from_secs(1))
+        .await;
+    let wire = body.collect().await.unwrap().to_bytes();
+    let wire = String::from_utf8_lossy(&wire);
+    assert_eq!(wire.matches("event: response.failed").count(), 1);
+    assert!(!wire.contains("response.completed"));
+    for value in [
+        r#""code":"LMX_DELIVERY_TIMEOUT""#,
+        r#""adapter_dispatched":true"#,
+        r#""generation_state":"finished""#,
+        r#""persistence_state":"committed""#,
+        r#""retryable":false"#,
+    ] {
+        assert!(wire.contains(value), "{wire}");
+    }
+    tokio::time::resume();
+    assert_eq!(rows(&state).await[0].status, "completed");
 }
 
 #[tokio::test]

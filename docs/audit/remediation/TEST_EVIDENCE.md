@@ -49,3 +49,14 @@
 | Gateway、Router、API types、Storage、Security、Desktop 测试 | 退出 0，103 通过，1 个真实 CLI 忽略 | `stage03-rust.log` |
 | 相关六 crate `cargo clippy --all-targets -- -D warnings` | 退出 0 | `stage03-clippy.log` |
 | `LOCALMUX_TEST_PORT=18328 bash scripts/sdk-smoke.sh` | 退出 0，两套 SDK 各 25 通过 | `stage03-sdk.log` |
+
+## Stage 04 · WP07a、WP08a、WP03a、WP03b、WP09
+
+| 命令或专项 | 结果 | 日志 |
+|---|---|---|
+| 连接隔离回归 | 9 通过，额度和同代次续接两项新增 | `stage04-quota-session.log` |
+| 调用记录及终态回归 | 16 通过，投递与持久化错误分别覆盖 | `stage04-execution.log` |
+| Adapter SDK、Codex、Desktop、Quota 专项 | 通过，涵盖正常回收、无关进程及 HTTP 进入/读取两个超时 | `stage04-process.log` |
+| Gateway、Adapter SDK、Desktop 严格 Clippy | 退出 0 | `stage04-clippy.log` |
+| `LOCALMUX_TEST_PORT=18329 bash scripts/sdk-smoke.sh` | 两套 SDK 各 25 通过 | `stage04-sdk.log` |
+| `bash scripts/verify.sh` | 退出 0，Rust 174 通过、2 忽略，前端 15 通过及类型/构建通过 | `stage04-verify.log` |

@@ -12,10 +12,10 @@ sequenceDiagram
     G->>G: 解析连接、检查冷却、等待执行席位
     G->>A: 执行公开 CLI 或 HTTP 调用
     A-->>G: 文本事件、使用量或错误
-    G-->>C: JSON 或 SSE
     opt 满足本地记录条件
-        G->>S: 更新调用终态和可用诊断
+        G->>S: 提交调用终态与续接映射
     end
+    G-->>C: JSON 或 SSE 终态
 ```
 
 1. 入站经过 `crates/gateway/src/execution.rs`，总预算 1200 秒覆盖认证、路由、排队、执行及响应消费。Key 仅认证本地网关，允许的型号和连接由 scope、路由与连接限制共同决定。目录中的未知能力保留来源及有效期。

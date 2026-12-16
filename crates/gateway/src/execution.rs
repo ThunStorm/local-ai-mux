@@ -4,6 +4,25 @@ use axum::{body::Body, extract::Request, middleware::Next, response::Response};
 use futures_util::StreamExt;
 use tokio::time::Instant;
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Persistence {
+    #[default]
+    NotStarted,
+    Pending,
+    Skipped,
+    Committed,
+    Failed,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Progress {
+    dispatched: bool,
+    generation_finished: bool,
+    persistence: Persistence,
+    terminal_persisted: bool,
+    response_ready: bool,
+}
+
 #[derive(Clone)]
 pub(crate) struct ExecutionBudget {
     pub accepted: Instant,
@@ -11,6 +30,7 @@ pub(crate) struct ExecutionBudget {
     pub deadline: Instant,
     pub request_id: String,
     pub recording_generation: Result<Option<i64>, ()>,
+    progress: std::sync::Arc<std::sync::Mutex<Progress>>,
     pub response_id: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     pub response_sequence: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub metrics: std::sync::Arc<std::sync::Mutex<localmux_storage::CallDiagnostics>>,
@@ -24,6 +44,7 @@ impl Default for ExecutionBudget {
             deadline: accepted + super::REQUEST_TIMEOUT,
             request_id: format!("req_{}", uuid::Uuid::new_v4().simple()),
             recording_generation: Ok(None),
+            progress: Default::default(),
             response_id: Default::default(),
             response_sequence: Default::default(),
             metrics: std::sync::Arc::new(std::sync::Mutex::new(
@@ -50,6 +71,62 @@ impl ExecutionBudget {
             .await
             .map(|setting| setting.enabled.then_some(setting.generation))
             .map_err(|_| ());
+    }
+
+    pub fn mark_dispatched(&self) {
+        self.progress.lock().unwrap().dispatched = true;
+    }
+
+    pub fn generation_finished(&self) {
+        self.progress.lock().unwrap().generation_finished = true;
+    }
+
+    pub fn response_ready(&self) {
+        let mut progress = self.progress.lock().unwrap();
+        progress.generation_finished = true;
+        progress.response_ready = true;
+    }
+
+    pub fn persistence(&self, persistence: Persistence) {
+        self.progress.lock().unwrap().persistence = persistence;
+    }
+
+    pub fn persistence_committed(&self, terminal_persisted: bool) {
+        let mut progress = self.progress.lock().unwrap();
+        progress.persistence = Persistence::Committed;
+        progress.terminal_persisted = terminal_persisted;
+    }
+
+    fn locally_finished(&self) -> bool {
+        let progress = self.progress.lock().unwrap();
+        progress.response_ready
+            && (progress.terminal_persisted || progress.persistence == Persistence::Skipped)
+    }
+
+    pub fn annotate_failure(&self, error: &mut serde_json::Value) {
+        let progress = self.progress.lock().unwrap();
+        error["adapter_dispatched"] = progress.dispatched.into();
+        if !progress.dispatched {
+            error["upstream_dispatched"] = false.into();
+        }
+        error["generation_state"] = if progress.generation_finished {
+            "finished"
+        } else if progress.dispatched {
+            "unconfirmed"
+        } else {
+            "not_dispatched"
+        }
+        .into();
+        error["persistence_state"] = match progress.persistence {
+            Persistence::NotStarted => "not_started",
+            Persistence::Pending => "pending",
+            Persistence::Skipped => "skipped",
+            Persistence::Committed => "committed",
+            Persistence::Failed => "failed",
+        }
+        .into();
+        error["delivery_state"] = "not_confirmed".into();
+        error["retryable"] = false.into();
     }
 
     pub fn record_timeout(&self, kind: &localmux_adapter_sdk::AdapterError) {
@@ -115,10 +192,38 @@ impl ExecutionBudget {
         Instant::now() >= self.deadline
     }
     pub fn timeout_response(&self) -> Response {
-        self.timeout_at(
-            localmux_adapter_sdk::TimeoutLayer::GatewayOverall,
-            super::REQUEST_TIMEOUT,
-        )
+        if self.locally_finished() {
+            return (
+                axum::http::StatusCode::GATEWAY_TIMEOUT,
+                axum::Json(serde_json::json!({"error":self.overall_timeout_error()})),
+            )
+                .into_response();
+        }
+        self.timeout_at(super::TimeoutLayer::GatewayOverall, super::REQUEST_TIMEOUT)
+    }
+
+    fn overall_timeout_error(&self) -> serde_json::Value {
+        let delivered_late = self.locally_finished();
+        let (code, layer, reason, message) = if delivered_late {
+            (
+                "LMX_DELIVERY_TIMEOUT",
+                "gateway_delivery",
+                "client_delivery_deadline",
+                "Result reached local completion before the delivery deadline expired",
+            )
+        } else {
+            (
+                "LMX_PROCESS_TIMEOUT",
+                "gateway_overall",
+                "overall_deadline",
+                "Request deadline exceeded",
+            )
+        };
+        let mut error = serde_json::json!({"message":message,"type":"localmux_error","code":code,"error_code":code,
+            "reason_code":reason,"timeout_layer":layer,"timeout_limit_ms":super::REQUEST_TIMEOUT.as_millis() as u64,
+            "limiting_layer":"gateway","request_id":self.request_id});
+        self.annotate_failure(&mut error);
+        error
     }
 }
 
@@ -176,7 +281,15 @@ pub(crate) async fn admit(
         let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
         if value["error"].is_object() {
             value["error"]["request_id"] = budget.request_id.clone().into();
+            budget.annotate_failure(&mut value["error"]);
+            let dispatched = value["error"]["adapter_dispatched"] == true;
             response = Response::from_parts(parts, Body::from(value.to_string()));
+            if dispatched {
+                response.headers_mut().insert(
+                    "x-should-retry",
+                    axum::http::HeaderValue::from_static("false"),
+                );
+            }
         } else {
             response = Response::from_parts(parts, Body::from(bytes));
         }
@@ -227,11 +340,22 @@ pub(crate) async fn admit(
     let task = StreamTask(task);
     let stream = async_stream::stream! {
         let _task = task;
+        let mut terminal_sent = false;
         while let Some(frame) = receiver.recv().await {
-            if budget.expired() { yield Ok(timeout_frame(&budget, responses)); return; }
+            if budget.expired() {
+                if !terminal_sent {
+                    yield Ok(failure_frame(&budget, responses, budget.overall_timeout_error(), true));
+                }
+                return;
+            }
+            if let Ok(bytes) = &frame {
+                terminal_sent |= terminal_frame(bytes, responses);
+            }
             yield frame;
         }
-        if timed_out.load(std::sync::atomic::Ordering::Relaxed) { yield Ok(timeout_frame(&budget, responses)); }
+        if !terminal_sent && timed_out.load(std::sync::atomic::Ordering::Relaxed) {
+            yield Ok(failure_frame(&budget, responses, budget.overall_timeout_error(), true));
+        }
     };
     Response::from_parts(parts, Body::from_stream(stream))
 }
@@ -241,13 +365,36 @@ impl Drop for StreamTask {
         self.0.abort();
     }
 }
-fn timeout_frame(budget: &ExecutionBudget, responses: bool) -> axum::body::Bytes {
-    let failure = serde_json::json!({"error":{"message":"Request deadline exceeded","type":"localmux_error","code":"LMX_PROCESS_TIMEOUT","error_code":"LMX_PROCESS_TIMEOUT","reason_code":"overall_deadline","timeout_layer":"gateway_overall","timeout_limit_ms":super::REQUEST_TIMEOUT.as_millis() as u64,"limiting_layer":"gateway","retryable":false,"request_id":budget.request_id}});
+fn terminal_frame(frame: &[u8], responses: bool) -> bool {
+    if responses {
+        [
+            b"event: response.completed\n".as_slice(),
+            b"event: response.incomplete\n",
+            b"event: response.failed\n",
+        ]
+        .iter()
+        .any(|prefix| frame.starts_with(prefix))
+    } else {
+        frame.starts_with(b"data: [DONE]\n") || frame.starts_with(b"data: {\"error\":")
+    }
+}
+
+pub(crate) fn failure_frame(
+    budget: &ExecutionBudget,
+    responses: bool,
+    mut error: serde_json::Value,
+    done: bool,
+) -> axum::body::Bytes {
+    budget.annotate_failure(&mut error);
     let frame = if responses {
-        let value = serde_json::json!({"type":"response.failed","sequence_number":budget.next_sequence(),"response":{"id":budget.response_id.lock().unwrap().clone(),"object":"response","status":"failed","output":[],"error":failure["error"]}});
+        let value = serde_json::json!({"type":"response.failed","sequence_number":budget.next_sequence(),"response":{"id":budget.response_id.lock().unwrap().clone(),"object":"response","status":"failed","output":[],"error":error}});
         format!("event: response.failed\ndata: {}\n\n", value)
     } else {
-        format!("data: {}\n\ndata: [DONE]\n\n", failure)
+        format!(
+            "data: {}\n\n{}",
+            serde_json::json!({"error":error}),
+            if done { "data: [DONE]\n\n" } else { "" }
+        )
     };
     frame.into()
 }

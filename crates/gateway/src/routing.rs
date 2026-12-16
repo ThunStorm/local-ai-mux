@@ -55,10 +55,7 @@ impl GatewayState {
         if !self.is_current(&connection).await {
             return Vec::new();
         }
-        let reserve_available = self
-            .quotas
-            .get(connection.id())
-            .is_some_and(|snapshot| snapshot.fresh_confirmed_available(now(), 600));
+        let reserve_available = connection.reserve_available(now());
         models
             .into_iter()
             .filter(|model| {
@@ -200,10 +197,7 @@ impl GatewayState {
         if ALIASES.contains(&requested) {
             let policy = self.route_policy().await;
             let mut check = target.clone();
-            check.candidate.reserve_available = self
-                .quotas
-                .get(target.connection.id())
-                .is_some_and(|snapshot| snapshot.fresh_confirmed_available(now(), 600));
+            check.candidate.reserve_available = target.connection.reserve_available(now());
             self.select_target(requested, &[check], None, &policy)
                 .map_err(|kind| {
                     Box::new(

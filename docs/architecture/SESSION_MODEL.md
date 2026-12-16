@@ -23,6 +23,8 @@ LocalAiMux Conversation 与 Provider 原生 session 分开存储。`conversation
 `x-localmux-source: playground` 仅是桌面 loopback 的来源标签，外部客户端可模仿，不作为权限证据；授权/Key 隔离仍由原有 Gateway 策略执行。短测试来源固定由内部入口设置。数据库启动恢复按当前单实例桌面生命周期执行，不作为多进程共享数据库协调协议。
 
 
+运行时续接还要求当前连接代次拥有该本地 Response。Gateway 仅在成功提交终态和映射后绑定最新 Response，连接丢弃时代次内绑定失效。旧历史可查询；重启或换代后，身份需要由新请求建立。
+
 ## 对话正文录制（2026-10-09）
 
 “记录对话内容”默认关闭，选择保存在 SQLite 并跨重启保留。关闭时原元数据记录继续存在；开启后，新调用在入口处保存完整 Chat messages（含 system/developer/user/assistant 与请求携带的历史）或 Responses input，保存 Gateway 实际收到的模型回答。显式短测试同样覆盖。开关不发起生成，也不改变原消息转发、能力/权限或费用策略。`store:false` 优先关闭本次元数据、正文与 Responses 映射保存。

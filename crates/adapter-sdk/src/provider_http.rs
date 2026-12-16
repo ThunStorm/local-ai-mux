@@ -1,6 +1,6 @@
 use crate::{
     text_stream, Adapter, AdapterError, EventStream, FinishReason, NormalizedRequest,
-    NormalizedResponse, NormalizedStream, ResponseMetadata, StreamEvent, TokenUsage,
+    NormalizedResponse, NormalizedStream, ResponseMetadata, StreamEvent, TimeoutLayer, TokenUsage,
 };
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -14,6 +14,19 @@ use std::{collections::HashMap, sync::RwLock};
 const MAX_CATALOG_JSON_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RESPONSE_JSON_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RESPONSE_TEXT_BYTES: usize = 8 * 1024 * 1024;
+const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn transport_error(error: reqwest::Error) -> AdapterError {
+    if error.is_timeout() {
+        AdapterError::TimeoutAt {
+            layer: TimeoutLayer::ProviderHttp,
+            limit: HTTP_REQUEST_TIMEOUT,
+        }
+    } else {
+        AdapterError::ProviderUnavailable
+    }
+}
+
 async fn bounded_json(response: reqwest::Response, limit: usize) -> Result<Value, AdapterError> {
     if response
         .content_length()
@@ -24,7 +37,7 @@ async fn bounded_json(response: reqwest::Response, limit: usize) -> Result<Value
     let mut stream = response.bytes_stream();
     let mut buffer = Vec::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| AdapterError::ProviderUnavailable)?;
+        let chunk = chunk.map_err(transport_error)?;
         if chunk.len() > limit.saturating_sub(buffer.len()) {
             return Err(AdapterError::OutputTooLarge);
         }
@@ -64,7 +77,7 @@ impl HttpProvider {
             return Err(AdapterError::Unsupported);
         }
         let mut builder = reqwest::Client::builder()
-            .timeout(Duration::from_secs(120))
+            .timeout(HTTP_REQUEST_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none());
         if matches!(url.host_str(), Some("127.0.0.1" | "localhost")) {
             builder = builder.no_proxy();
@@ -118,7 +131,7 @@ impl HttpProvider {
             .bearer_auth(self.key.expose_secret())
             .send()
             .await
-            .map_err(|_| AdapterError::ProviderUnavailable)?;
+            .map_err(transport_error)?;
         match response.status().as_u16() {
             200..=299 => Ok(response),
             401 | 403 => Err(AdapterError::AuthRequired),
@@ -240,7 +253,7 @@ impl Adapter for HttpProvider {
             let mut buffer = Vec::new();
             let mut metadata = ResponseMetadata::default();
             while let Some(chunk) = bytes.next().await {
-                let chunk = chunk.map_err(|_| AdapterError::ProviderUnavailable)?;
+                let chunk = chunk.map_err(transport_error)?;
                 if chunk.len() > (1024_usize * 1024).saturating_sub(buffer.len()) { Err(AdapterError::OutputTooLarge)?; }
                 buffer.extend_from_slice(&chunk);
                 while let Some((end, separator_len)) = frame_end(&buffer) {
@@ -441,6 +454,70 @@ mod body_limit_tests {
         }
         server.abort();
     }
+    #[tokio::test]
+    async fn http_deadline_remains_distinct_before_headers_and_during_body() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let reached = std::sync::Arc::new(tokio::sync::Notify::new());
+        let copy = reached.clone();
+        let app = Router::new()
+            .route(
+                "/headers",
+                get(move || {
+                    let copy = copy.clone();
+                    async move {
+                        copy.notify_one();
+                        std::future::pending::<String>().await
+                    }
+                }),
+            )
+            .route(
+                "/body",
+                get(|| async {
+                    Response::builder()
+                        .body(Body::from_stream(
+                            futures_util::stream::once(async {
+                                Ok::<_, std::io::Error>(Bytes::from_static(b"{"))
+                            })
+                            .chain(futures_util::stream::pending()),
+                        ))
+                        .unwrap()
+                }),
+            );
+        let server = tokio::spawn(axum::serve(listener, app).into_future());
+        let provider = std::sync::Arc::new(
+            HttpProvider::new("fixture", base, SecretString::from("synthetic".to_string()))
+                .unwrap(),
+        );
+        let headers = tokio::spawn({
+            let provider = provider.clone();
+            async move {
+                provider
+                    .response(provider.client.get(provider.endpoint("headers")))
+                    .await
+            }
+        });
+        reached.notified().await;
+        tokio::time::pause();
+        tokio::time::advance(HTTP_REQUEST_TIMEOUT + Duration::from_secs(1)).await;
+        assert!(
+            matches!(headers.await.unwrap(), Err(AdapterError::TimeoutAt { layer: TimeoutLayer::ProviderHttp, limit }) if limit == HTTP_REQUEST_TIMEOUT)
+        );
+        tokio::time::resume();
+
+        let response = provider
+            .response(provider.client.get(provider.endpoint("body")))
+            .await
+            .unwrap();
+        tokio::time::pause();
+        let body = tokio::spawn(bounded_json(response, 1024));
+        tokio::time::advance(HTTP_REQUEST_TIMEOUT + Duration::from_secs(1)).await;
+        assert!(
+            matches!(body.await.unwrap(), Err(AdapterError::TimeoutAt { layer: TimeoutLayer::ProviderHttp, limit }) if limit == HTTP_REQUEST_TIMEOUT)
+        );
+        server.abort();
+    }
+
     #[tokio::test]
     async fn http_nonstream_text_cannot_bypass_the_gateway_output_limit() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

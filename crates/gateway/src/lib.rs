@@ -23,7 +23,7 @@ use localmux_api_types::{
     AssistantMessage, ChatRequest, ChatResponse, Choice, ModelList, ModelObject, Usage,
 };
 use localmux_domain::{AdapterKind, HealthStatus, ModelDescriptor};
-use localmux_quota::{QuotaRegistry, QuotaSnapshot};
+use localmux_quota::{QuotaBucket, QuotaSnapshot, QuotaSource};
 use localmux_router::{CircuitBreaker, CooldownReason, RouteCandidate, RouteError, RoutePolicy};
 use localmux_security::{KeyRateLimiter, KeyRestrictions};
 use sha2::{Digest, Sha256};
@@ -84,6 +84,9 @@ struct Connection {
     generation: ConnectionGeneration,
     catalog: Arc<Mutex<Option<CatalogObservation>>>,
     active: Arc<AtomicUsize>,
+    quota_buckets: Arc<std::sync::RwLock<Vec<QuotaBucket>>>,
+    quota_refresh: Arc<Mutex<Option<Instant>>>,
+    resumable_responses: Arc<std::sync::Mutex<HashMap<String, String>>>,
 }
 impl Connection {
     fn new(adapter: Arc<dyn Adapter>, models: Option<Vec<ModelDescriptor>>) -> Self {
@@ -94,8 +97,38 @@ impl Connection {
                 models.map(|models| CatalogObservation::new(Some(models))),
             )),
             active: Arc::new(AtomicUsize::new(0)),
+            quota_buckets: Default::default(),
+            quota_refresh: Default::default(),
+            resumable_responses: Default::default(),
         }
     }
+
+    fn reserve_available(&self, now: i64) -> bool {
+        let buckets = self.quota_buckets.read().unwrap();
+        !buckets.is_empty()
+            && buckets.iter().all(|bucket| {
+                bucket.as_snapshot().fresh_confirmed_available(now, 600)
+                    && bucket.reset_at.is_none_or(|reset| reset > now)
+            })
+    }
+
+    fn owns_response(&self, conversation: &str, response: &str) -> bool {
+        self.resumable_responses
+            .lock()
+            .unwrap()
+            .get(conversation)
+            .is_some_and(|latest| latest == response)
+    }
+
+    fn remember_response(&self, mapping: localmux_storage::NewResponseMapping) {
+        if mapping.provider_session_id.is_some() {
+            self.resumable_responses
+                .lock()
+                .unwrap()
+                .insert(mapping.conversation_id, mapping.response_id);
+        }
+    }
+
     fn as_ref(&self) -> &dyn Adapter {
         self.adapter.as_ref()
     }
@@ -115,7 +148,6 @@ pub struct GatewayState {
     adapters: Arc<RwLock<Vec<Connection>>>,
     policy: Arc<RwLock<RoutePolicy>>,
     breaker: Arc<CircuitBreaker>,
-    quotas: Arc<QuotaRegistry>,
     limiter: Arc<KeyRateLimiter>,
     active_runs: Arc<AtomicUsize>,
     agent_lanes: Arc<Mutex<HashMap<String, AgentLane>>>,
@@ -136,7 +168,6 @@ impl GatewayState {
             adapters: Arc::new(RwLock::new(Vec::new())),
             policy: Arc::new(RwLock::new(RoutePolicy::default())),
             breaker: Arc::new(CircuitBreaker::default()),
-            quotas: Arc::new(QuotaRegistry::new(Duration::from_secs(60))),
             limiter: Arc::new(KeyRateLimiter::default()),
             active_runs: Arc::new(AtomicUsize::new(0)),
             agent_lanes: Arc::new(Mutex::new(HashMap::new())),
@@ -360,12 +391,29 @@ impl GatewayState {
     pub async fn set_route_policy(&self, policy: RoutePolicy) {
         *self.policy.write().await = policy;
     }
-    pub fn quota_snapshot(&self, id: &str) -> Option<QuotaSnapshot> {
-        self.quotas.get(id)
+    pub async fn quota_snapshot(&self, id: &str) -> Option<QuotaSnapshot> {
+        let connection = self.connection(id).await?;
+        let snapshot = connection
+            .quota_buckets
+            .read()
+            .unwrap()
+            .first()
+            .map(QuotaBucket::as_snapshot);
+        snapshot
     }
-    pub fn restore_quota_snapshot(&self, snapshot: QuotaSnapshot) {
-        self.quotas.update(snapshot);
+
+    pub async fn quota_buckets(&self) -> Vec<QuotaBucket> {
+        let connections = self.adapters.read().await;
+        let mut buckets: Vec<_> = connections
+            .iter()
+            .flat_map(|connection| connection.quota_buckets.read().unwrap().clone())
+            .collect();
+        buckets.sort_by(|a, b| {
+            (&a.connection_id, &a.bucket_id).cmp(&(&b.connection_id, &b.bucket_id))
+        });
+        buckets
     }
+
     pub async fn refresh_quota_for(&self, id: &str, force: bool) {
         if let Some(connection) = self.connection(id).await {
             self.refresh_connection_quota(&connection, force).await;
@@ -373,28 +421,60 @@ impl GatewayState {
     }
 
     async fn refresh_connection_quota(&self, connection: &Connection, force: bool) {
-        let id = connection.id();
+        let requested_at = Instant::now();
+        let mut refresh = connection.quota_refresh.lock().await;
         if !self.is_current(connection).await
-            || (!force && !self.quotas.should_refresh(id, Instant::now()))
+            || refresh.is_some_and(|last| {
+                last >= requested_at || (!force && last.elapsed() < Duration::from_secs(60))
+            })
         {
             return;
         }
-        let Ok(buckets) = connection.get_quotas().await else {
+        let result = connection.get_quotas().await;
+        *refresh = Some(Instant::now());
+        let Ok(buckets) = result else {
             return;
         };
+        let now = now();
+        if buckets.is_empty()
+            || buckets.iter().any(|bucket| {
+                bucket.connection_id != connection.id()
+                    || bucket.source != QuotaSource::ProviderReported
+                    || bucket.observed_at <= 0
+                    || bucket.observed_at > now
+                    || bucket
+                        .remaining
+                        .is_some_and(|value| !value.is_finite() || value < 0.0)
+                    || bucket
+                        .limit
+                        .is_some_and(|value| !value.is_finite() || value < 0.0)
+            })
+        {
+            return;
+        }
+        if buckets.iter().any(|reported| {
+            connection
+                .quota_buckets
+                .read()
+                .unwrap()
+                .iter()
+                .any(|previous| {
+                    reported.bucket_id == previous.bucket_id
+                        && reported.observed_at < previous.observed_at
+                })
+        }) {
+            return;
+        }
+
         let adapters = self.adapters.read().await;
         if contains_instance(&adapters, connection)
-            && !buckets.is_empty()
-            && buckets
-                .iter()
-                .all(|item| item.source == localmux_quota::QuotaSource::ProviderReported)
-            && localmux_storage::save_quota_buckets(&self.pool, id, &buckets)
+            && localmux_storage::save_quota_buckets(&self.pool, connection.id(), &buckets)
                 .await
                 .is_ok()
         {
-            let snapshot = buckets[0].as_snapshot();
-            let _ = localmux_storage::save_quota_snapshot(&self.pool, &snapshot).await;
-            self.quotas.update(snapshot);
+            let _ =
+                localmux_storage::save_quota_snapshot(&self.pool, &buckets[0].as_snapshot()).await;
+            *connection.quota_buckets.write().unwrap() = buckets;
         }
     }
 
@@ -529,13 +609,16 @@ impl GatewayState {
             .persist()
             .await
             .map_err(|_| AdapterError::ProcessFailed)?;
-        result
+        let connection = result?;
+        self.ensure_current(&connection)
+            .await
+            .map_err(|_| AdapterError::ProviderUnavailable)
     }
     async fn verify_reported_model_inner(
         &self,
         model: &str,
         call: recording::Call,
-    ) -> Result<(), AdapterError> {
+    ) -> Result<Connection, AdapterError> {
         let (id, _) = model
             .split_once('/')
             .ok_or(AdapterError::ModelUnavailable)?;
@@ -569,6 +652,7 @@ impl GatewayState {
             .await
             .map_err(|_| AdapterError::ProviderUnavailable)?;
         mark_dispatch(&mut permit);
+        call.budget().mark_dispatched();
         let _adapter_run = self.begin_adapter(&adapter);
         let adapter_timer = call.budget().measure(execution::Phase::Adapter);
         let response = tokio::time::timeout_at(
@@ -594,7 +678,7 @@ impl GatewayState {
             return Err(AdapterError::ProcessFailed);
         }
         call.result(&response.metadata);
-        Ok(())
+        Ok(adapter)
     }
 }
 fn contains_instance(connections: &[Connection], target: &Connection) -> bool {
@@ -1092,6 +1176,7 @@ async fn chat_inner(
         return *response;
     }
     mark_dispatch(&mut permit);
+    call.budget().mark_dispatched();
     let adapter = adapter.clone();
     let adapter_run = state.begin_adapter(&adapter);
     let adapter_timer = call.budget().measure(execution::Phase::Adapter);
@@ -1146,6 +1231,7 @@ async fn chat_inner(
                     },
                     Ok(Some(Ok(StreamEvent::Usage(usage)))) if !completed => { metadata.usage = usage.validated(); call.metadata(&metadata); },
                     Ok(Some(Ok(StreamEvent::Completed(mut reported)))) if !completed => {
+                        call.budget().generation_finished();
                         reported = reported.validated(); reported.usage = reported.usage.or(metadata.usage.take()); metadata = reported; call.metadata(&metadata); completed = true;
                     },
                     Ok(Some(Ok(_))) => { failure = Some("LMX_INVALID_RESPONSE"); break; },
@@ -1176,6 +1262,7 @@ async fn chat_inner(
     }
     let mut response = match tokio::time::timeout_at(deadline, adapter.invoke(normalized)).await {
         Ok(Ok(response)) => {
+            call.budget().generation_finished();
             state.mark_success(&adapter).await;
             response
         }
