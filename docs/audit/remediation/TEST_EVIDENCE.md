@@ -1,0 +1,23 @@
+# 稳定性治理测试证据
+
+## Stage 00 / WP00
+
+详见 [Stage 00 验收](stage-00/ACCEPTANCE.md)。日志保存在开发 Worktree 同级的 `evidence/`。下列源文件位于原 checkout 的 `docs/LocalAiMux_Independent_Audit_Kit_2026-12-16/`，原件由原 checkout 保留。
+
+| 审计输入 | SHA-256 |
+|---|---|
+| 00_BASELINE.md | `dc95910444a7b309a828c1b55b419615d2100ef1cd23898c56de1817629d38f9` |
+| 01_INDEPENDENT_AUDIT.md | `500f546ba9a9be964e3422403409ce72df7c2dada762f9871e8f3f7a29889dc0` |
+| 02_CROSS_VALIDATION.md | `3b6d5806bbfb8014ce0864205b270b8489b0d07a15229b00483caf29c9514616` |
+| 03_REVISED_IMPLEMENTATION_PLAN.md | `25d0dfae10497bfafed2b2d9474e229d3543f8184c9fc06f03c8fd6780461e1d` |
+| 04_EXECUTIVE_SUMMARY.md | `9f117d5d1aadb12a97b28f0089d1f83540962b5063fc03dad38f910cb60389ab` |
+| findings.json | `53b546c8a41f08b19861ad59ce18ec4a28ffff04d10525f0776a6a295a3c7499` |
+| audit_coverage.md | `4ec82e0c8609d3aae330f8704930686b890b5f4d73b2618f5c4aeb4cff84742a` |
+| test_evidence.md | `3b72dff05feb28588f5d6a8c794dcd2b0bf98abbeef61567e2faf6f67ca6e8bf` |
+
+| 命令 | 结果 | 日志 |
+|---|---|---|
+| `cargo test --locked --workspace` | 退出 0，161 通过，2 项真实 CLI 目录测试忽略 | `stage00-cargo-test.log` |
+| 发布检查、`cargo fmt --check`、`pnpm typecheck/test/build` | 退出 0，前端 12 通过 | `stage00-frontend.log` |
+| `LOCALMUX_TEST_PORT=18326 bash scripts/sdk-smoke.sh` | 退出 0，Python 25 通过、TypeScript 25 通过 | `stage00-sdk.log` |
+| 同 SHA ARM64 停顿录制反例 | 审计原日志显示 1 失败，确认 LOCAL-001 | 原审计 `review/sequence.log` |
