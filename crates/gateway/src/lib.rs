@@ -1,6 +1,7 @@
 mod execution;
 mod recording;
 mod responses;
+mod routing;
 
 use axum::{
     body::Bytes,
@@ -21,7 +22,7 @@ use localmux_adapter_sdk::{
 use localmux_api_types::{
     AssistantMessage, ChatRequest, ChatResponse, Choice, ModelList, ModelObject, Usage,
 };
-use localmux_domain::{AdapterKind, CostMode, HealthStatus, ModelDescriptor};
+use localmux_domain::{AdapterKind, HealthStatus, ModelDescriptor};
 use localmux_quota::{QuotaRegistry, QuotaSnapshot};
 use localmux_router::{CircuitBreaker, CooldownReason, RouteCandidate, RouteError, RoutePolicy};
 use localmux_security::{KeyRateLimiter, KeyRestrictions};
@@ -46,37 +47,81 @@ pub const REQUEST_TIMEOUT: Duration =
     Duration::from_secs(localmux_adapter_sdk::cli::MAX_CLI_IDLE_SECONDS);
 const AGENT_QUEUE_TIMEOUT: Duration = Duration::from_secs(30);
 const AGENT_REQUEST_INTERVAL: Duration = Duration::from_secs(5);
+const CATALOG_ERROR_TTL: Duration = Duration::from_secs(5);
 const MAX_BODY: usize = 1024 * 1024;
-type CatalogCache = Arc<Mutex<HashMap<String, (Instant, i64, Vec<ModelDescriptor>)>>>;
+struct CatalogObservation {
+    checked_at: Instant,
+    observed_at: i64,
+    models: Option<Vec<ModelDescriptor>>,
+}
+
+impl CatalogObservation {
+    fn new(models: Option<Vec<ModelDescriptor>>) -> Self {
+        Self {
+            checked_at: Instant::now(),
+            observed_at: now(),
+            models,
+        }
+    }
+
+    fn is_fresh(&self) -> bool {
+        let ttl = if self.models.is_some() {
+            Duration::from_secs(300)
+        } else {
+            CATALOG_ERROR_TTL
+        };
+        self.checked_at.elapsed() < ttl
+    }
+}
+
+/// In-memory identity of a specific registration, including re-registration of the same adapter.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ConnectionGeneration(Uuid);
+
+#[derive(Clone)]
+struct Connection {
+    adapter: Arc<dyn Adapter>,
+    generation: ConnectionGeneration,
+    catalog: Arc<Mutex<Option<CatalogObservation>>>,
+    active: Arc<AtomicUsize>,
+}
+impl Connection {
+    fn new(adapter: Arc<dyn Adapter>, models: Option<Vec<ModelDescriptor>>) -> Self {
+        Self {
+            adapter,
+            generation: ConnectionGeneration(Uuid::new_v4()),
+            catalog: Arc::new(Mutex::new(
+                models.map(|models| CatalogObservation::new(Some(models))),
+            )),
+            active: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+    fn as_ref(&self) -> &dyn Adapter {
+        self.adapter.as_ref()
+    }
+}
+impl std::ops::Deref for Connection {
+    type Target = dyn Adapter;
+    fn deref(&self) -> &Self::Target {
+        self.adapter.as_ref()
+    }
+}
 type AgentLane = Arc<Mutex<Option<tokio::time::Instant>>>;
 type AgentPermit = OwnedMutexGuard<Option<tokio::time::Instant>>;
 
 #[derive(Clone)]
 pub struct GatewayState {
     pub pool: SqlitePool,
-    adapters: Arc<RwLock<Vec<Arc<dyn Adapter>>>>,
+    adapters: Arc<RwLock<Vec<Connection>>>,
     policy: Arc<RwLock<RoutePolicy>>,
     breaker: Arc<CircuitBreaker>,
     quotas: Arc<QuotaRegistry>,
-    catalog: CatalogCache,
     limiter: Arc<KeyRateLimiter>,
     active_runs: Arc<AtomicUsize>,
     agent_lanes: Arc<Mutex<HashMap<String, AgentLane>>>,
     cli_idle_seconds: Arc<std::sync::atomic::AtomicU64>,
     limits_update: Arc<Mutex<()>>,
-    adapter_runs: Arc<std::sync::Mutex<HashMap<String, usize>>>,
-}
-struct AdapterRun(Arc<std::sync::Mutex<HashMap<String, usize>>>, String);
-impl Drop for AdapterRun {
-    fn drop(&mut self) {
-        let mut runs = self.0.lock().unwrap();
-        if let Some(n) = runs.get_mut(&self.1) {
-            *n -= 1;
-            if *n == 0 {
-                runs.remove(&self.1);
-            }
-        }
-    }
+    connection_changes: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
 struct ActiveRun(Arc<AtomicUsize>);
 impl Drop for ActiveRun {
@@ -92,7 +137,6 @@ impl GatewayState {
             policy: Arc::new(RwLock::new(RoutePolicy::default())),
             breaker: Arc::new(CircuitBreaker::default()),
             quotas: Arc::new(QuotaRegistry::new(Duration::from_secs(60))),
-            catalog: Arc::new(Mutex::new(HashMap::new())),
             limiter: Arc::new(KeyRateLimiter::default()),
             active_runs: Arc::new(AtomicUsize::new(0)),
             agent_lanes: Arc::new(Mutex::new(HashMap::new())),
@@ -100,7 +144,7 @@ impl GatewayState {
                 localmux_adapter_sdk::cli::CLI_IDLE_TIMEOUT.as_secs(),
             )),
             limits_update: Arc::new(Mutex::new(())),
-            adapter_runs: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            connection_changes: Default::default(),
         }
     }
     pub fn cli_idle_timeout_seconds(&self) -> u64 {
@@ -142,7 +186,7 @@ impl GatewayState {
             .adapters
             .try_write()
             .expect("new gateway adapters lock")
-            .push(Arc::new(MockEcho));
+            .push(Connection::new(Arc::new(MockEcho), None));
         state
     }
     pub fn active_tasks(&self) -> usize {
@@ -151,51 +195,58 @@ impl GatewayState {
     pub fn warning_count(&self) -> usize {
         self.breaker.open_count(Instant::now())
     }
-    fn begin_adapter(&self, id: &str) -> AdapterRun {
-        *self
-            .adapter_runs
-            .lock()
-            .unwrap()
-            .entry(id.into())
-            .or_default() += 1;
-        AdapterRun(self.adapter_runs.clone(), id.into())
+    fn begin_adapter(&self, connection: &Connection) -> ActiveRun {
+        connection.active.fetch_add(1, Ordering::Relaxed);
+        ActiveRun(connection.active.clone())
     }
-    /// Local activity/health only; never probes a model or reads private account state.
-    pub async fn connection_runtime_status(&self, id: &str) -> serde_json::Value {
-        let adapter = self
-            .adapters
+
+    async fn connection(&self, id: &str) -> Option<Connection> {
+        self.adapters
             .read()
             .await
             .iter()
-            .find(|a| a.id() == id)
-            .cloned();
-        let status = if let Some(adapter) = adapter {
-            if !matches!(
-                adapter.health().await,
+            .find(|item| item.id() == id)
+            .cloned()
+    }
+
+    async fn is_current(&self, connection: &Connection) -> bool {
+        contains_instance(&self.adapters.read().await, connection)
+    }
+
+    async fn ensure_current(&self, connection: &Connection) -> Result<(), Box<Response>> {
+        if self.is_current(connection).await {
+            Ok(())
+        } else {
+            Err(Box::new(error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "LMX_PROVIDER_UNAVAILABLE",
+                "Connection changed before dispatch",
+            )))
+        }
+    }
+
+    /// Local activity/health only; never probes a model or reads private account state.
+    pub async fn connection_runtime_status(&self, id: &str) -> serde_json::Value {
+        let mut status = "UNAVAILABLE";
+        if let Some(connection) = self.connection(id).await {
+            let healthy = matches!(
+                connection.health().await,
                 HealthStatus::Healthy | HealthStatus::Degraded
-            ) {
-                "UNAVAILABLE"
-            } else if !self.breaker.available(id, Instant::now()) {
-                "COOLDOWN"
-            } else {
-                let lane = self.agent_lanes.lock().await.get(id).cloned();
-                if lane.is_some_and(|lane| lane.try_lock().is_err()) {
+            );
+            let lane = self.agent_lanes.lock().await.get(id).cloned();
+            let adapters = self.adapters.read().await;
+            if healthy && contains_instance(&adapters, &connection) {
+                status = if !self.breaker.available(id, Instant::now()) {
+                    "COOLDOWN"
+                } else if lane.is_some_and(|lane| lane.try_lock().is_err()) {
                     "BUSY"
-                } else if self
-                    .adapter_runs
-                    .lock()
-                    .unwrap()
-                    .get(id)
-                    .is_some_and(|n| *n > 0)
-                {
+                } else if connection.active.load(Ordering::Relaxed) > 0 {
                     "ACTIVE"
                 } else {
                     "IDLE"
-                }
+                };
             }
-        } else {
-            "UNAVAILABLE"
-        };
+        }
         serde_json::json!({"state":status,"source":"local_gateway_activity_and_adapter_health","observed_at":now()})
     }
     fn begin_run(&self) -> ActiveRun {
@@ -219,7 +270,7 @@ impl GatewayState {
             .or_default()
             .clone();
         let queue_timer = budget.measure(execution::Phase::Queue);
-        let mut permit = tokio::time::timeout_at(
+        let permit = tokio::time::timeout_at(
             budget.child_deadline(AGENT_QUEUE_TIMEOUT),
             lane.lock_owned(),
         )
@@ -256,89 +307,49 @@ impl GatewayState {
         if let Some(response) = connection_cooldown(self, adapter.id()) {
             return Err(Box::new(response));
         }
-        *permit = Some(tokio::time::Instant::now());
         Ok(Some(permit))
     }
     pub async fn invalidate_catalog(&self, id: &str) {
-        self.catalog.lock().await.remove(id);
+        if let Some(connection) = self.connection(id).await {
+            *connection.catalog.lock().await = None;
+        }
     }
-    pub async fn seed_catalog(&self, id: &str, models: Vec<ModelDescriptor>) {
-        self.catalog
-            .lock()
-            .await
-            .insert(id.to_owned(), (Instant::now(), now(), models));
-    }
-    pub async fn invalidate_all_catalog(&self) {
-        self.catalog
-            .lock()
-            .await
-            .retain(|_, (time, _, _)| time.elapsed() < Duration::from_secs(30));
-    }
-    async fn available_candidates(&self) -> Vec<RouteCandidate> {
-        let adapters = self.adapters.read().await.clone();
-        let mut candidates = Vec::new();
-        for adapter in adapters {
-            let health = adapter.health().await;
-            if !matches!(health, HealthStatus::Healthy | HealthStatus::Degraded) {
-                continue;
-            }
-            // ponytail: one catalog lock serializes provider refreshes; use per-connection locks if measured latency requires it.
-            let mut cache = self.catalog.lock().await;
-            let mut models = if let Some((_, _, models)) = cache
-                .get(adapter.id())
-                .filter(|(time, _, _)| time.elapsed() < Duration::from_secs(300))
-            {
-                models.clone()
-            } else {
-                match adapter.list_models().await {
-                    Ok(models) => {
-                        cache.insert(adapter.id().into(), (Instant::now(), now(), models.clone()));
-                        models
-                    }
-                    Err(_) => {
-                        cache.remove(adapter.id());
-                        continue;
-                    }
-                }
-            };
-            for model in &mut models {
-                model.chat.expire_evidence(now());
-            }
-            if let Some((_, _, cached)) = cache.get_mut(adapter.id()) {
-                *cached = models.clone();
-            }
-            drop(cache);
-            for model in models {
-                candidates.push(RouteCandidate {
-                    model_id: model.id,
-                    connection_id: adapter.id().into(),
-                    cost_mode: model.cost_mode,
-                    quota_multiplier: None,
-                    reserve_available: self
-                        .quotas
-                        .get(adapter.id())
-                        .is_some_and(|snapshot| snapshot.fresh_confirmed_available(now(), 600)),
-                    health: health.clone(),
-                });
+
+    pub async fn seed_catalog_for(
+        &self,
+        id: &str,
+        generation: ConnectionGeneration,
+        models: Vec<ModelDescriptor>,
+    ) {
+        if let Some(connection) = self.connection(id).await {
+            if connection.generation == generation {
+                *connection.catalog.lock().await = Some(CatalogObservation::new(Some(models)));
             }
         }
-        candidates
     }
+
+    pub async fn invalidate_all_catalog(&self) {
+        let adapters = self.adapters.read().await.clone();
+        for connection in adapters {
+            let mut entry = connection.catalog.lock().await;
+            if entry.as_ref().is_some_and(|observation| {
+                observation.checked_at.elapsed() >= Duration::from_secs(30)
+            }) {
+                *entry = None;
+            }
+        }
+    }
+
     pub async fn route_status(&self) -> Vec<(String, Option<String>)> {
-        let candidates = self.available_candidates().await;
+        let targets = self.catalog_targets(None).await;
         let policy = self.route_policy().await;
-        ["free", "cheap", "balanced", "best"]
+        routing::ALIASES
             .into_iter()
             .map(|alias| {
-                let target = localmux_router::select(
-                    alias,
-                    &candidates,
-                    &policy,
-                    &self.breaker,
-                    Instant::now(),
-                )
-                .ok()
-                .map(|candidate| candidate.model_id.clone());
+                let target = self
+                    .select_target(alias, &targets, None, &policy)
+                    .ok()
+                    .map(|target| target.descriptor.id.clone());
                 (alias.to_owned(), target)
             })
             .collect()
@@ -356,51 +367,102 @@ impl GatewayState {
         self.quotas.update(snapshot);
     }
     pub async fn refresh_quota_for(&self, id: &str, force: bool) {
-        if !force && !self.quotas.should_refresh(id, Instant::now()) {
+        if let Some(connection) = self.connection(id).await {
+            self.refresh_connection_quota(&connection, force).await;
+        }
+    }
+
+    async fn refresh_connection_quota(&self, connection: &Connection, force: bool) {
+        let id = connection.id();
+        if !self.is_current(connection).await
+            || (!force && !self.quotas.should_refresh(id, Instant::now()))
+        {
             return;
         }
-        let adapter = self
-            .adapters
-            .read()
-            .await
-            .iter()
-            .find(|adapter| adapter.id() == id)
-            .cloned();
-        if let Some(adapter) = adapter {
-            if let Ok(buckets) = adapter.get_quotas().await {
-                if !buckets.is_empty()
-                    && buckets
-                        .iter()
-                        .all(|item| item.source == localmux_quota::QuotaSource::ProviderReported)
-                    && localmux_storage::save_quota_buckets(&self.pool, id, &buckets)
-                        .await
-                        .is_ok()
-                {
-                    let snapshot = buckets[0].as_snapshot();
-                    let _ = localmux_storage::save_quota_snapshot(&self.pool, &snapshot).await;
-                    self.quotas.update(snapshot);
-                }
-            }
+        let Ok(buckets) = connection.get_quotas().await else {
+            return;
+        };
+        let adapters = self.adapters.read().await;
+        if contains_instance(&adapters, connection)
+            && !buckets.is_empty()
+            && buckets
+                .iter()
+                .all(|item| item.source == localmux_quota::QuotaSource::ProviderReported)
+            && localmux_storage::save_quota_buckets(&self.pool, id, &buckets)
+                .await
+                .is_ok()
+        {
+            let snapshot = buckets[0].as_snapshot();
+            let _ = localmux_storage::save_quota_snapshot(&self.pool, &snapshot).await;
+            self.quotas.update(snapshot);
         }
     }
+
     pub async fn refresh_quotas(&self, force: bool) {
         let adapters = self.adapters.read().await.clone();
-        for adapter in adapters {
-            self.refresh_quota_for(adapter.id(), force).await;
+        for connection in adapters {
+            self.refresh_connection_quota(&connection, force).await;
         }
     }
-    pub async fn register(&self, adapter: Arc<dyn Adapter>) {
-        self.invalidate_catalog(adapter.id()).await;
-        let mut adapters = self.adapters.write().await;
-        adapters.retain(|current| current.id() != adapter.id());
-        adapters.push(adapter);
-    }
-    pub async fn unregister(&self, id: &str) {
-        self.invalidate_catalog(id).await;
-        self.adapters
-            .write()
+
+    pub async fn lock_connection_change(&self, id: &str) -> OwnedMutexGuard<()> {
+        let lock = self
+            .connection_changes
+            .lock()
             .await
-            .retain(|adapter| adapter.id() != id);
+            .entry(id.to_owned())
+            .or_default()
+            .clone();
+        lock.lock_owned().await
+    }
+
+    pub async fn register(&self, adapter: Arc<dyn Adapter>) {
+        self.replace_connection(Connection::new(adapter, None))
+            .await;
+    }
+
+    pub async fn register_with_catalog(
+        &self,
+        adapter: Arc<dyn Adapter>,
+        models: Vec<ModelDescriptor>,
+    ) -> ConnectionGeneration {
+        let connection = Connection::new(adapter, Some(models));
+        let generation = connection.generation;
+        self.replace_connection(connection).await;
+        generation
+    }
+
+    async fn replace_connection(&self, connection: Connection) {
+        let mut adapters = self.adapters.write().await;
+        self.breaker.success(connection.id());
+        adapters.retain(|current| current.id() != connection.id());
+        adapters.push(connection);
+    }
+
+    pub async fn unregister(&self, id: &str) {
+        let mut adapters = self.adapters.write().await;
+        self.breaker.success(id);
+        adapters.retain(|adapter| adapter.id() != id);
+    }
+
+    async fn mark_success(&self, connection: &Connection) {
+        let adapters = self.adapters.read().await;
+        if contains_instance(&adapters, connection) {
+            self.breaker.success(connection.id());
+        }
+    }
+
+    async fn mark_cooldown(
+        &self,
+        connection: &Connection,
+        duration: Duration,
+        reason: CooldownReason,
+    ) {
+        let adapters = self.adapters.read().await;
+        if contains_instance(&adapters, connection) {
+            self.breaker
+                .open_with_reason(connection.id(), Instant::now(), duration, reason);
+        }
     }
     pub async fn create_key(&self, scopes: &[&str]) -> anyhow::Result<(String, String)> {
         self.create_key_with_policy(scopes, KeyRestrictions::default())
@@ -474,27 +536,27 @@ impl GatewayState {
         model: &str,
         call: recording::Call,
     ) -> Result<(), AdapterError> {
-        let candidate = self
-            .available_candidates()
+        let (id, _) = model
+            .split_once('/')
+            .ok_or(AdapterError::ModelUnavailable)?;
+        let connection = self
+            .connection(id)
             .await
-            .into_iter()
-            .find(|candidate| candidate.model_id == model)
             .ok_or(AdapterError::ModelUnavailable)?;
         let adapter = self
-            .adapters
-            .read()
+            .connection_targets(connection)
             .await
-            .iter()
-            .find(|adapter| adapter.id() == candidate.connection_id)
-            .cloned()
-            .ok_or(AdapterError::ModelUnavailable)?;
+            .into_iter()
+            .find(|target| target.descriptor.id == model)
+            .ok_or(AdapterError::ModelUnavailable)?
+            .connection;
         call.target(
             model,
             adapter.id(),
             &format!("test_{}", Uuid::new_v4().simple()),
             None,
         );
-        let _permit = self
+        let mut permit = self
             .acquire_agent(adapter.as_ref(), &call.budget())
             .await
             .map_err(|_| AdapterError::RateLimited)?;
@@ -503,7 +565,11 @@ impl GatewayState {
             .await
             .map_err(|_| AdapterError::ProcessFailed)?;
         call.budget().metrics.lock().unwrap().auth_route_ms = Some(call.budget().elapsed_ms());
-        let _adapter_run = self.begin_adapter(adapter.id());
+        self.ensure_current(&adapter)
+            .await
+            .map_err(|_| AdapterError::ProviderUnavailable)?;
+        mark_dispatch(&mut permit);
+        let _adapter_run = self.begin_adapter(&adapter);
         let adapter_timer = call.budget().measure(execution::Phase::Adapter);
         let response = tokio::time::timeout_at(
             call.budget().deadline,
@@ -531,6 +597,12 @@ impl GatewayState {
         Ok(())
     }
 }
+fn contains_instance(connections: &[Connection], target: &Connection) -> bool {
+    connections
+        .iter()
+        .any(|item| item.generation == target.generation)
+}
+
 fn hash_key(key: &str) -> String {
     format!("{:x}", Sha256::digest(key.as_bytes()))
 }
@@ -624,6 +696,20 @@ async fn authorized(
 fn error(status: StatusCode, code: &str, message: &str) -> Response {
     (status, Json(serde_json::json!({"error":{"message":message,"type":"localmux_error","code":code,"error_code":code,"param":null,"limiting_layer":"unknown","retryable":false,"request_id":Uuid::new_v4().to_string()}}))).into_response()
 }
+fn permission_denied() -> Box<Response> {
+    Box::new(error(
+        StatusCode::FORBIDDEN,
+        "LMX_PERMISSION_DENIED",
+        "API key cannot invoke this route",
+    ))
+}
+
+fn mark_dispatch(permit: &mut Option<AgentPermit>) {
+    if let Some(permit) = permit {
+        **permit = Some(tokio::time::Instant::now());
+    }
+}
+
 fn target_allowed(
     record: &localmux_storage::ApiKeyRecord,
     requested: &str,
@@ -641,30 +727,29 @@ async fn models(State(state): State<GatewayState>, headers: HeaderMap) -> Respon
         Ok(key) => key,
         Err(response) => return *response,
     };
-    let candidates = state.available_candidates().await;
-    let adapters = state.adapters.read().await.clone();
-    let permitted = |candidate: &RouteCandidate, requested: &str| {
-        adapters
-            .iter()
-            .find(|adapter| adapter.id() == candidate.connection_id)
-            .is_some_and(|adapter| {
-                target_allowed(&key, requested, &candidate.model_id, adapter.as_ref())
-            })
-    };
-    let mut data: Vec<ModelObject> = candidates
+    let targets = state.catalog_targets(Some(&key)).await;
+    let mut data: Vec<ModelObject> = targets
         .iter()
-        .filter(|candidate| permitted(candidate, &candidate.model_id))
-        .map(|candidate| ModelObject {
-            id: candidate.model_id.clone(),
+        .filter(|target| {
+            target_allowed(
+                &key,
+                &target.descriptor.id,
+                &target.descriptor.id,
+                target.connection.as_ref(),
+            )
+        })
+        .map(|target| ModelObject {
+            id: target.descriptor.id.clone(),
             object: "model",
             created: 0,
-            owned_by: candidate.connection_id.clone(),
+            owned_by: target.connection.id().into(),
         })
         .collect();
     let policy = state.route_policy().await;
-    for alias in ["free", "cheap", "balanced", "best"] {
-        if localmux_router::select(alias, &candidates, &policy, &state.breaker, Instant::now())
-            .is_ok_and(|candidate| permitted(candidate, alias))
+    for alias in routing::ALIASES {
+        if state
+            .select_target(alias, &targets, Some(&key), &policy)
+            .is_ok()
         {
             data.push(ModelObject {
                 id: alias.into(),
@@ -700,51 +785,33 @@ async fn chat_models(State(state): State<GatewayState>, headers: HeaderMap) -> R
         Ok(key) => key,
         Err(response) => return *response,
     };
-    let candidates = state.available_candidates().await;
-    let adapters = state.adapters.read().await.clone();
-    let catalog = state.catalog.lock().await;
+    let targets = state.catalog_targets(Some(&key)).await;
     let mut data = Vec::new();
-    for candidate in candidates {
-        let Some(adapter) = adapters
-            .iter()
-            .find(|adapter| adapter.id() == candidate.connection_id)
-        else {
-            continue;
-        };
-        if !target_allowed(
-            &key,
-            &candidate.model_id,
-            &candidate.model_id,
-            adapter.as_ref(),
-        ) {
+    for target in targets {
+        let adapter = &target.connection;
+        let model = &target.descriptor;
+        if !target_allowed(&key, &model.id, &model.id, adapter.as_ref()) {
             continue;
         }
-        if let Some(model) = catalog
-            .values()
-            .flat_map(|(_, _, models)| models)
-            .find(|model| model.id == candidate.model_id)
-        {
-            let age = catalog
-                .get(adapter.id())
-                .map(|(at, _, _)| at.elapsed().as_secs())
-                .unwrap_or(300);
-            let observed_at = catalog.get(adapter.id()).map(|(_, at, _)| *at).unwrap_or(0);
-            let runtime = state.connection_runtime_status(adapter.id()).await;
-            data.push(serde_json::json!({"runtime":runtime,"catalog":{"observed_at":observed_at,"expires_at":observed_at+300,"ttl_seconds":300,"status":if age < 300 { "CURRENT" } else { "STALE" },"source":"adapter_public_catalog","live_verified":false},"id":model.id,"provider":model.provider_id,"stream":model.supports_streaming,"chat":model.chat,"connection_id":model.connection_id.as_deref().unwrap_or(adapter.id()),"adapter":adapter.id(),"identity_scope":"adapter_compat"}));
+        let runtime = state.connection_runtime_status(adapter.id()).await;
+        if !state.is_current(adapter).await {
+            continue;
         }
+        let observed_at = target.observed_at;
+        data.push(serde_json::json!({"runtime":runtime,"catalog":{"observed_at":observed_at,"expires_at":observed_at+300,"ttl_seconds":300,"status":if now()-observed_at < 300 { "CURRENT" } else { "STALE" },"source":"adapter_public_catalog","live_verified":false},"id":model.id,"provider":model.provider_id,"stream":model.supports_streaming,"chat":model.chat,"connection_id":model.connection_id.as_deref().unwrap_or(adapter.id()),"adapter":adapter.id(),"identity_scope":"adapter_compat"}));
     }
     Json(serde_json::json!({"schema_version":2,"data":data})).into_response()
 }
-fn breaker_error(state: &GatewayState, adapter_id: &str, kind: &AdapterError) {
+async fn breaker_error(state: &GatewayState, connection: &Connection, kind: &AdapterError) {
     if matches!(
         kind,
         AdapterError::RateLimited | AdapterError::QuotaExhausted
     ) {
         let state = state.clone();
-        let id = adapter_id.to_owned();
+        let connection = connection.clone();
         tokio::spawn(async move {
-            state.invalidate_catalog(&id).await;
-            state.refresh_quota_for(&id, false).await;
+            *connection.catalog.lock().await = None;
+            state.refresh_connection_quota(&connection, false).await;
         });
     }
     let duration = match kind {
@@ -757,12 +824,9 @@ fn breaker_error(state: &GatewayState, adapter_id: &str, kind: &AdapterError) {
         _ => None,
     };
     if let Some((seconds, reason)) = duration {
-        state.breaker.open_with_reason(
-            adapter_id,
-            Instant::now(),
-            Duration::from_secs(seconds),
-            reason,
-        );
+        state
+            .mark_cooldown(connection, Duration::from_secs(seconds), reason)
+            .await;
     }
 }
 async fn chat(
@@ -897,43 +961,15 @@ async fn chat_inner(
             "A user message is required",
         );
     };
-    let adapters = state.adapters.read().await.clone();
-    let requested = request.model.as_str();
-    let virtual_route = matches!(requested, "free" | "cheap" | "balanced" | "best");
-    let actual_model = if virtual_route {
-        let candidates = state.available_candidates().await;
-        let policy = state.route_policy().await;
-        match localmux_router::select(
-            requested,
-            &candidates,
-            &policy,
-            &state.breaker,
-            Instant::now(),
-        ) {
-            Ok(candidate) => candidate.model_id.clone(),
-            Err(kind) => return route_error(kind),
-        }
-    } else {
-        request.model.clone()
+    let target = match state.resolve_target(&key, &request.model, None).await {
+        Ok(target) => target,
+        Err(response) => return *response,
     };
-    let Some(adapter) = adapters
-        .iter()
-        .find(|adapter| actual_model.starts_with(&format!("{}/", adapter.id())))
-    else {
-        return error(
-            StatusCode::NOT_FOUND,
-            "LMX_MODEL_UNAVAILABLE",
-            "Model unavailable",
-        );
-    };
-    if !target_allowed(&key, &request.model, &actual_model, adapter.as_ref()) {
-        return error(
-            StatusCode::FORBIDDEN,
-            "LMX_PERMISSION_DENIED",
-            "API key cannot invoke this route",
-        );
-    }
+    let adapter = &target.connection;
+    let actual_model = target.descriptor.id.clone();
     let adapter_id = adapter.id().to_owned();
+    let descriptor = &target.descriptor;
+    let virtual_route = routing::ALIASES.contains(&request.model.as_str());
     call.target(&actual_model, &adapter_id, "", None);
     let parameters = localmux_adapter_sdk::ChatParameters {
         temperature: request.temperature,
@@ -957,17 +993,6 @@ async fn chat_inner(
                 )
             }
         },
-    };
-    state.available_candidates().await;
-    let descriptor = state
-        .catalog
-        .lock()
-        .await
-        .get(&adapter_id)
-        .and_then(|(_, _, models)| models.iter().find(|model| model.id == actual_model))
-        .cloned();
-    let Some(descriptor) = descriptor else {
-        return adapter_error(AdapterError::ModelUnavailable);
     };
     if let Err(kind) = parameters.validate(&descriptor.chat) {
         return adapter_error(kind);
@@ -1004,28 +1029,6 @@ async fn chat_inner(
                 .and_then(|d| d.limiting_layer.as_deref())
                 .unwrap_or("adapter"),
         );
-    }
-    if !virtual_route {
-        if let Some(response) = connection_cooldown(&state, &adapter_id) {
-            return response;
-        }
-        let exact = [RouteCandidate {
-            model_id: actual_model.clone(),
-            connection_id: adapter_id.clone(),
-            cost_mode: CostMode::Unknown,
-            quota_multiplier: None,
-            reserve_available: false,
-            health: adapter.health().await,
-        }];
-        if let Err(kind) = localmux_router::select(
-            &actual_model,
-            &exact,
-            &state.route_policy().await,
-            &state.breaker,
-            Instant::now(),
-        ) {
-            return connection_cooldown(&state, &adapter_id).unwrap_or_else(|| route_error(kind));
-        }
     }
     let normalized = NormalizedRequest {
         cli_idle_timeout: call.budget().cli_idle_timeout,
@@ -1069,7 +1072,7 @@ async fn chat_inner(
             .into(),
         );
     }
-    let permit = match state.acquire_agent(adapter.as_ref(), &call.budget()).await {
+    let mut permit = match state.acquire_agent(adapter.as_ref(), &call.budget()).await {
         Ok(permit) => permit,
         Err(response) => return *response,
     };
@@ -1082,7 +1085,15 @@ async fn chat_inner(
     let id = format!("chatcmpl-{}", Uuid::new_v4().simple());
     let created = now();
     call.target(&actual_model, &adapter_id, &id, None);
-    let adapter_run = state.begin_adapter(&adapter_id);
+    if let Err(response) = state
+        .confirm_dispatch(&key, "chat:invoke", &request.model, &target, &call.budget())
+        .await
+    {
+        return *response;
+    }
+    mark_dispatch(&mut permit);
+    let adapter = adapter.clone();
+    let adapter_run = state.begin_adapter(&adapter);
     let adapter_timer = call.budget().measure(execution::Phase::Adapter);
     if request.stream {
         let startup_timer = call.budget().measure(execution::Phase::Startup);
@@ -1095,13 +1106,17 @@ async fn chat_inner(
             Ok(Ok(stream)) => stream,
             Ok(Err(kind)) => {
                 call.budget().record_timeout(&kind);
-                breaker_error(&state, &adapter_id, &kind);
+                breaker_error(&state, &adapter, &kind).await;
                 return adapter_error(kind);
             }
             Err(_) => {
                 state
-                    .breaker
-                    .open(&adapter_id, Instant::now(), Duration::from_secs(30));
+                    .mark_cooldown(
+                        &adapter,
+                        Duration::from_secs(30),
+                        CooldownReason::TransientFailure,
+                    )
+                    .await;
                 return call
                     .budget()
                     .timeout_at(TimeoutLayer::GatewayStartup, Duration::from_secs(30));
@@ -1134,9 +1149,9 @@ async fn chat_inner(
                         reported = reported.validated(); reported.usage = reported.usage.or(metadata.usage.take()); metadata = reported; call.metadata(&metadata); completed = true;
                     },
                     Ok(Some(Ok(_))) => { failure = Some("LMX_INVALID_RESPONSE"); break; },
-                    Ok(None) => { if completed { route_state.breaker.success(&adapter_id); } else { failure = Some("LMX_STREAM_INTERRUPTED"); } break; },
-                    Ok(Some(Err(kind))) => { call.budget().record_timeout(&kind); breaker_error(&route_state, &adapter_id, &kind); failure = Some(adapter_error_details(&kind).1); break; },
-                    Err(_) => { call.budget().record_deadline(TimeoutLayer::GatewayStreamIdle, stream_idle); route_state.breaker.open(&adapter_id, Instant::now(), Duration::from_secs(30)); failure = Some("LMX_PROCESS_TIMEOUT"); break; },
+                    Ok(None) => { if completed { route_state.mark_success(&adapter).await; } else { failure = Some("LMX_STREAM_INTERRUPTED"); } break; },
+                    Ok(Some(Err(kind))) => { call.budget().record_timeout(&kind); breaker_error(&route_state, &adapter, &kind).await; failure = Some(adapter_error_details(&kind).1); break; },
+                    Err(_) => { call.budget().record_deadline(TimeoutLayer::GatewayStreamIdle, stream_idle); route_state.mark_cooldown(&adapter, Duration::from_secs(30), CooldownReason::TransientFailure).await; failure = Some("LMX_PROCESS_TIMEOUT"); break; },
                 }
             }
             drop(adapter_timer);
@@ -1161,12 +1176,12 @@ async fn chat_inner(
     }
     let mut response = match tokio::time::timeout_at(deadline, adapter.invoke(normalized)).await {
         Ok(Ok(response)) => {
-            state.breaker.success(&adapter_id);
+            state.mark_success(&adapter).await;
             response
         }
         Ok(Err(error_kind)) => {
             call.budget().record_timeout(&error_kind);
-            breaker_error(&state, &adapter_id, &error_kind);
+            breaker_error(&state, &adapter, &error_kind).await;
             return adapter_error(error_kind);
         }
         Err(_) => return call.budget().timeout_response(),

@@ -32,6 +32,7 @@ pub struct StreamOptions {
     pub include_usage: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChatMessage {
     pub role: String,
     pub content: Value,
@@ -105,19 +106,27 @@ pub fn response_input_text(value: &Value) -> Option<String> {
     if items.len() != 1 || items[0]["role"] != "user" {
         return None;
     }
-    let user = &items[0];
-    if let Some(text) = user["content"].as_str() {
+    let user = items[0].as_object()?;
+    if user
+        .keys()
+        .any(|key| !matches!(key.as_str(), "type" | "role" | "content"))
+        || user.get("type").is_some_and(|kind| kind != "message")
+    {
+        return None;
+    }
+    let content = user.get("content")?;
+    if let Some(text) = content.as_str() {
         return Some(text.to_owned());
     }
-    let parts = user["content"].as_array()?;
+    let parts = content.as_array()?;
     let text: Vec<&str> = parts
         .iter()
         .map(|part| {
-            if part["type"] == "input_text" {
-                part["text"].as_str()
-            } else {
-                None
+            let part = part.as_object()?;
+            if part.len() != 2 || part.get("type")? != "input_text" {
+                return None;
             }
+            part.get("text")?.as_str()
         })
         .collect::<Option<_>>()?;
     Some(text.join("\n"))

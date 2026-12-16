@@ -4,6 +4,8 @@
 
 服务名LocalAiMux，绑定127.0.0.1:8317；公开端点与Key/模型/连接过滤、严格参数能力、store:false、Responses会话身份保持。GET /api/health兼容增加service=LocalAiMux和编译version；execution_limits报告request_timeout_seconds=1200，cli_idle_timeout_seconds与agent_stream_idle_timeout_seconds为当前已保存值（30–1200，默认180），stream_idle_timeout_seconds=180仅指HTTP Provider typed流等待。生成请求不能覆盖设置；桌面试对话客户端仍独立120秒。精确层级见[Streaming](STREAMING.md#v020-当前计时契约2026-10-26)。
 
+Chat 和 Responses 的精确模型必须匹配目标连接目录。别名、模型列表和派发共用权限规则；等待派发期间发生撤销、降权或同 ID 重连，会阻断旧请求。Chat 文本 message 只接收 role/content；Responses 文本输入可用字符串或单个 user 消息，支持可选的 type=message 和带 type=input_text 的文本片段。消息或片段携带无法映射的字段时返回 400。
+
 下方日期段是兼容协议演进；旧计时数值以当前基线为准。真实Provider/平台验收见[TODO](../TODO.md)。
 
 已实现 `GET /v1/models` 和 `POST /v1/chat/completions`，支持 Mock `mock/echo` 文字输入、非流式和 SSE；请求需要 `Authorization: Bearer lmx_...`。聊天只接受 `system/user/assistant` 文字消息，工具与多模态尚未启用。官方 Python/TypeScript SDK 已通过 Mock 模型列表、非流式与流式消费测试。

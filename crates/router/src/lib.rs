@@ -113,6 +113,16 @@ pub fn select<'a>(
     breaker: &CircuitBreaker,
     now: Instant,
 ) -> Result<&'a RouteCandidate, RouteError> {
+    select_from(requested, candidates.iter(), policy, breaker, now)
+}
+
+pub fn select_from<'a>(
+    requested: &str,
+    mut candidates: impl Iterator<Item = &'a RouteCandidate>,
+    policy: &RoutePolicy,
+    breaker: &CircuitBreaker,
+    now: Instant,
+) -> Result<&'a RouteCandidate, RouteError> {
     let eligible = |candidate: &&RouteCandidate| {
         matches!(
             candidate.health,
@@ -121,7 +131,6 @@ pub fn select<'a>(
     };
     if !matches!(requested, "free" | "cheap" | "balanced" | "best") {
         return candidates
-            .iter()
             .find(|candidate| {
                 candidate.model_id == requested
                     && breaker.available(&candidate.connection_id, now)
@@ -141,7 +150,6 @@ pub fn select<'a>(
             .as_deref()
             .ok_or(RouteError::NoEligibleRoute)?;
         return candidates
-            .iter()
             .filter(eligible)
             .find(|candidate| candidate.model_id == target)
             .ok_or(RouteError::NoEligibleRoute);
@@ -150,7 +158,6 @@ pub fn select<'a>(
         return Err(RouteError::NoEligibleRoute);
     }
     let mut allowed: Vec<&RouteCandidate> = candidates
-        .iter()
         .filter(eligible)
         .filter(|candidate| match requested {
             "free" => {

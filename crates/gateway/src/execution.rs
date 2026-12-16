@@ -291,7 +291,8 @@ mod tests {
         let state = super::super::GatewayState::new(localmux_storage::open_memory().await.unwrap());
         tokio::time::pause();
         let initial = ExecutionBudget::default();
-        let permit = state.acquire_agent(&Agent, &initial).await.unwrap();
+        let mut permit = state.acquire_agent(&Agent, &initial).await.unwrap();
+        super::super::mark_dispatch(&mut permit);
         let budget = ExecutionBudget::default();
         let pending = tokio::spawn({
             let state = state.clone();
@@ -301,7 +302,8 @@ mod tests {
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_secs(25)).await;
         drop(permit);
-        let permit = pending.await.unwrap().unwrap();
+        let mut permit = pending.await.unwrap().unwrap();
+        super::super::mark_dispatch(&mut permit);
         let timer = budget.measure(Phase::Adapter);
         tokio::time::sleep(Duration::from_secs(10)).await;
         drop(timer);
@@ -320,12 +322,12 @@ mod tests {
                 <= super::super::REQUEST_TIMEOUT - Duration::from_secs(35)
         );
         drop(permit);
-        drop(
-            state
-                .acquire_agent(&Agent, &ExecutionBudget::default())
-                .await
-                .unwrap(),
-        );
+        let mut permit = state
+            .acquire_agent(&Agent, &ExecutionBudget::default())
+            .await
+            .unwrap();
+        super::super::mark_dispatch(&mut permit);
+        drop(permit);
         let expired_interval = ExecutionBudget {
             deadline: tokio::time::Instant::now() + Duration::from_secs(1),
             ..Default::default()

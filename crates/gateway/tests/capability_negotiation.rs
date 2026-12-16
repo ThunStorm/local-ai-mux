@@ -290,8 +290,7 @@ async fn stale_evidence_does_not_advertise_parameters_and_catalog_refresh_restor
             e.expires_at = Some(301);
         }
     }
-    state.register(Arc::new(adapter)).await;
-    state.seed_catalog("negotiated", old).await;
+    state.register_with_catalog(Arc::new(adapter), old).await;
     let (_, key) = state
         .create_key(&["models:read", "chat:invoke"])
         .await

@@ -274,12 +274,25 @@ pub async fn update_api_key_access(
 }
 
 pub async fn active_api_key(pool: &SqlitePool, hash: &str) -> anyhow::Result<Option<ApiKeyRecord>> {
-    use sqlx::Row;
     let row =
         sqlx::query("SELECT id, scopes, allowed_routes, allowed_connections, execution_profile, rate_limit_per_minute FROM api_keys WHERE key_hash = ? AND revoked_at IS NULL")
             .bind(hash)
             .fetch_optional(pool)
             .await?;
+    decode_api_key(row)
+}
+
+pub async fn active_api_key_by_id(
+    pool: &SqlitePool,
+    id: &str,
+) -> anyhow::Result<Option<ApiKeyRecord>> {
+    let row = sqlx::query("SELECT id, scopes, allowed_routes, allowed_connections, execution_profile, rate_limit_per_minute FROM api_keys WHERE id = ? AND revoked_at IS NULL")
+        .bind(id).fetch_optional(pool).await?;
+    decode_api_key(row)
+}
+
+fn decode_api_key(row: Option<sqlx::sqlite::SqliteRow>) -> anyhow::Result<Option<ApiKeyRecord>> {
+    use sqlx::Row;
     row.map(|row| {
         let profile: String = row.try_get("execution_profile")?;
         Ok(ApiKeyRecord {

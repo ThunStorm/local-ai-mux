@@ -11,54 +11,45 @@ use axum::{
 };
 use futures_util::StreamExt;
 use localmux_adapter_sdk::{
-    Adapter, AdapterError, FinishReason, NormalizedRequest, NormalizedResponse, ResponseMetadata,
+    AdapterError, FinishReason, NormalizedRequest, NormalizedResponse, ResponseMetadata,
     StreamEvent, TimeoutLayer, TokenUsage,
 };
 use localmux_api_types::{response_input_text, ResponsesRequest};
-use localmux_domain::{CostMode, HealthStatus};
-use localmux_router::{RouteCandidate, RouteError};
 use serde_json::{json, Value};
-use std::{
-    convert::Infallible,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{convert::Infallible, time::Duration};
 use uuid::Uuid;
 
 struct Context {
-    adapter: Arc<dyn Adapter>,
-    model: String,
+    target: super::routing::Target,
     conversation_id: String,
     provider_session_id: Option<String>,
 }
 
 async fn context(
     state: &GatewayState,
-    owner_key_id: &str,
+    key: &localmux_storage::ApiKeyRecord,
     requested: &str,
     previous_id: Option<&str>,
     store: bool,
     call: &super::recording::Call,
 ) -> Result<Context, Box<Response>> {
-    let adapters = state.adapters.read().await.clone();
     if let Some(previous_id) = previous_id {
-        let mapping =
-            localmux_storage::response_conversation(&state.pool, previous_id, owner_key_id)
-                .await
-                .map_err(|_| {
-                    Box::new(error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "LMX_INTERNAL_ERROR",
-                        "Session lookup failed",
-                    ))
-                })?
-                .ok_or_else(|| {
-                    Box::new(error(
-                        StatusCode::NOT_FOUND,
-                        "LMX_SESSION_NOT_FOUND",
-                        "Previous response not found or not latest",
-                    ))
-                })?;
+        let mapping = localmux_storage::response_conversation(&state.pool, previous_id, &key.id)
+            .await
+            .map_err(|_| {
+                Box::new(error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "LMX_INTERNAL_ERROR",
+                    "Session lookup failed",
+                ))
+            })?
+            .ok_or_else(|| {
+                Box::new(error(
+                    StatusCode::NOT_FOUND,
+                    "LMX_SESSION_NOT_FOUND",
+                    "Previous response not found or not latest",
+                ))
+            })?;
         call.target(
             &mapping.model_id,
             &mapping.adapter_id,
@@ -72,7 +63,7 @@ async fn context(
                 "Upstream model does not support resume",
             )));
         }
-        let virtual_route = matches!(requested, "free" | "cheap" | "balanced" | "best");
+        let virtual_route = super::routing::ALIASES.contains(&requested);
         if !virtual_route && requested != mapping.model_id {
             if store {
                 let _ = localmux_storage::record_run_event(
@@ -90,152 +81,49 @@ async fn context(
                 "Model change requires a new conversation",
             )));
         }
-        let Some(adapter) = adapters
-            .into_iter()
-            .find(|item| item.id() == mapping.adapter_id)
-        else {
-            return Err(Box::new(error(
-                StatusCode::BAD_GATEWAY,
-                "LMX_SESSION_RESUME_FAILED",
-                "Sticky provider is unavailable",
-            )));
-        };
-        let candidate = if virtual_route {
-            state
-                .available_candidates()
-                .await
-                .into_iter()
-                .find(|item| item.model_id == mapping.model_id)
-        } else {
-            Some(RouteCandidate {
-                model_id: mapping.model_id.clone(),
-                connection_id: mapping.adapter_id.clone(),
-                cost_mode: CostMode::Unknown,
-                quota_multiplier: None,
-                reserve_available: false,
-                health: adapter.health().await,
-            })
-        };
-        let Some(candidate) = candidate else {
-            return Err(Box::new(error(
-                StatusCode::BAD_GATEWAY,
-                "LMX_SESSION_RESUME_FAILED",
-                "Sticky model is unavailable",
-            )));
-        };
-        if let Some(response) = super::connection_cooldown(state, adapter.id()) {
-            return Err(Box::new(response));
-        }
-        if let Err(reason) = localmux_router::select(
-            if virtual_route {
-                requested
-            } else {
-                &mapping.model_id
-            },
-            &[candidate],
-            &state.route_policy().await,
-            &state.breaker,
-            Instant::now(),
-        ) {
-            if let Some(response) = super::connection_cooldown(state, adapter.id()) {
-                return Err(Box::new(response));
-            }
-            if store {
-                let _ = localmux_storage::record_run_event(
-                    &state.pool,
-                    &mapping.id,
-                    "STICKY_ROUTE_UNAVAILABLE",
-                    &json!({"reason":reason.to_string()}).to_string(),
-                    now(),
-                )
-                .await;
-            }
-            return Err(Box::new(if reason == RouteError::FreePoolExhausted {
-                error(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "LMX_FREE_POOL_EXHAUSTED",
-                    "Free sticky model is no longer eligible",
-                )
-            } else {
-                error(
+        let target = match state
+            .resolve_target(
+                key,
+                requested,
+                Some((&mapping.adapter_id, &mapping.model_id)),
+            )
+            .await
+        {
+            Ok(target) => target,
+            Err(response) if response.status() == StatusCode::NOT_FOUND => {
+                if store {
+                    let _ = localmux_storage::record_run_event(
+                        &state.pool,
+                        &mapping.id,
+                        "STICKY_ROUTE_UNAVAILABLE",
+                        r#"{"reason":"sticky model unavailable"}"#,
+                        now(),
+                    )
+                    .await;
+                }
+                return Err(Box::new(error(
                     StatusCode::BAD_GATEWAY,
                     "LMX_SESSION_RESUME_FAILED",
-                    "Sticky route unavailable",
-                )
-            }));
+                    "Sticky model is unavailable",
+                )));
+            }
+            Err(response) => return Err(response),
+        };
+        if !target.descriptor.supports_session {
+            return Err(Box::new(error(
+                StatusCode::CONFLICT,
+                "LMX_SESSION_RESUME_FAILED",
+                "Upstream model does not support resume",
+            )));
         }
         return Ok(Context {
-            adapter,
-            model: mapping.model_id,
+            target,
             conversation_id: mapping.id,
             provider_session_id: mapping.provider_session_id,
         });
     }
-    let actual_model = if matches!(requested, "free" | "cheap" | "balanced" | "best") {
-        let candidates = state.available_candidates().await;
-        localmux_router::select(
-            requested,
-            &candidates,
-            &state.route_policy().await,
-            &state.breaker,
-            Instant::now(),
-        )
-        .map_err(|reason| {
-            Box::new(match reason {
-                RouteError::FreePoolExhausted => error(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "LMX_FREE_POOL_EXHAUSTED",
-                    "No confirmed free model is available",
-                ),
-                _ => error(
-                    StatusCode::NOT_FOUND,
-                    "LMX_MODEL_UNAVAILABLE",
-                    "No eligible route",
-                ),
-            })
-        })?
-        .model_id
-        .clone()
-    } else {
-        requested.to_owned()
-    };
-    let adapter = adapters
-        .into_iter()
-        .find(|item| actual_model.starts_with(&format!("{}/", item.id())))
-        .ok_or_else(|| {
-            Box::new(error(
-                StatusCode::NOT_FOUND,
-                "LMX_MODEL_UNAVAILABLE",
-                "Model unavailable",
-            ))
-        })?;
-    let candidate = [RouteCandidate {
-        model_id: actual_model.clone(),
-        connection_id: adapter.id().into(),
-        cost_mode: CostMode::Unknown,
-        quota_multiplier: None,
-        reserve_available: false,
-        health: adapter.health().await,
-    }];
-    if let Some(response) = super::connection_cooldown(state, adapter.id()) {
-        return Err(Box::new(response));
-    }
-    if matches!(
-        candidate[0].health,
-        HealthStatus::AuthRequired
-            | HealthStatus::Offline
-            | HealthStatus::Unsupported
-            | HealthStatus::QuotaExhausted
-    ) {
-        return Err(Box::new(error(
-            StatusCode::BAD_GATEWAY,
-            "LMX_PROVIDER_UNAVAILABLE",
-            "Provider unavailable",
-        )));
-    }
     Ok(Context {
-        adapter,
-        model: actual_model,
+        target: state.resolve_target(key, requested, None).await?,
         conversation_id: Uuid::new_v4().to_string(),
         provider_session_id: None,
     })
@@ -355,7 +243,7 @@ async fn create_inner(
     }
     let context = match context(
         &state,
-        &key.id,
+        &key,
         &request.model,
         request.previous_response_id.as_deref(),
         request.store.unwrap_or(true),
@@ -366,16 +254,12 @@ async fn create_inner(
         Ok(value) => value,
         Err(response) => return *response,
     };
-    if !super::target_allowed(
-        &key,
-        &request.model,
-        &context.model,
-        context.adapter.as_ref(),
-    ) {
-        return error(
-            StatusCode::FORBIDDEN,
-            "LMX_PERMISSION_DENIED",
-            "API key cannot invoke this route",
+    if request.stream && !context.target.descriptor.supports_streaming {
+        return super::protocol_error(
+            "LMX_UNSUPPORTED_PARAMETER",
+            "stream",
+            "unsupported",
+            "adapter",
         );
     }
     let metadata =
@@ -384,14 +268,14 @@ async fn create_inner(
     let message_id = format!("msg_{}", Uuid::new_v4().simple());
     let created = now();
     call.target(
-        &context.model,
-        context.adapter.id(),
+        &context.target.descriptor.id,
+        context.target.connection.id(),
         &response_id,
         Some(&context.conversation_id),
     );
     let normalized = NormalizedRequest {
         cli_idle_timeout: call.budget().cli_idle_timeout,
-        model: context.model.clone(),
+        model: context.target.descriptor.id.clone(),
         prompt,
         messages: Vec::new(),
         parameters: Default::default(),
@@ -412,14 +296,13 @@ async fn create_inner(
             .into(),
         );
     }
-    let permit = match state
-        .acquire_agent(context.adapter.as_ref(), &call.budget())
+    let mut permit = match state
+        .acquire_agent(context.target.connection.as_ref(), &call.budget())
         .await
     {
         Ok(permit) => permit,
         Err(response) => return *response,
     };
-    call.hold_permit(permit);
     if let Some(previous) = request.previous_response_id.as_deref() {
         match localmux_storage::response_conversation(&state.pool, previous, &key.id).await {
             Ok(Some(_)) => (),
@@ -434,19 +317,34 @@ async fn create_inner(
         }
     }
     let deadline = call.budget().deadline;
-    let stream_idle = if context.adapter.kind() == localmux_domain::AdapterKind::Agent {
+    let stream_idle = if context.target.connection.kind() == localmux_domain::AdapterKind::Agent {
         call.budget().cli_idle_timeout
     } else {
         super::STREAM_IDLE_TIMEOUT
     };
-    let adapter_run = state.begin_adapter(context.adapter.id());
+    if let Err(response) = state
+        .confirm_dispatch(
+            &key,
+            "responses:invoke",
+            &request.model,
+            &context.target,
+            &call.budget(),
+        )
+        .await
+    {
+        return *response;
+    }
+    super::mark_dispatch(&mut permit);
+    call.hold_permit(permit);
+    let adapter_run = state.begin_adapter(&context.target.connection);
     let adapter_timer = call.budget().measure(super::execution::Phase::Adapter);
     if request.stream {
         let startup_timer = call.budget().measure(super::execution::Phase::Startup);
         let session = match tokio::time::timeout_at(
             call.budget().child_deadline(Duration::from_secs(30)),
             context
-                .adapter
+                .target
+                .connection
                 .invoke_session_events(normalized, context.provider_session_id.as_deref()),
         )
         .await
@@ -461,15 +359,17 @@ async fn create_inner(
             }
             Ok(Err(kind)) => {
                 call.budget().record_timeout(&kind);
-                super::breaker_error(&state, context.adapter.id(), &kind);
+                super::breaker_error(&state, &context.target.connection, &kind).await;
                 return adapter_error(kind);
             }
             Err(_) => {
-                state.breaker.open(
-                    context.adapter.id(),
-                    Instant::now(),
-                    Duration::from_secs(30),
-                );
+                state
+                    .mark_cooldown(
+                        &context.target.connection,
+                        Duration::from_secs(30),
+                        super::CooldownReason::TransientFailure,
+                    )
+                    .await;
                 return call
                     .budget()
                     .timeout_at(TimeoutLayer::GatewayStartup, Duration::from_secs(30));
@@ -485,7 +385,7 @@ async fn create_inner(
 
             let mut provider_stream = session.stream;
             let mut text = String::new();
-            yield Ok::<Event, Infallible>(event("response.created", json!({"type":"response.created","sequence_number":call.budget().next_sequence(),"response":{"id":response_id,"object":"response","created_at":created,"status":"in_progress","model":context.model,"output":[]}})));
+            yield Ok::<Event, Infallible>(event("response.created", json!({"type":"response.created","sequence_number":call.budget().next_sequence(),"response":{"id":response_id,"object":"response","created_at":created,"status":"in_progress","model":context.target.descriptor.id,"output":[]}})));
             yield Ok(event("response.output_item.added", json!({"type":"response.output_item.added","sequence_number":call.budget().next_sequence(),"output_index":0,"item":{"id":message_id,"type":"message","status":"in_progress","role":"assistant","content":[]}})));
             yield Ok(event("response.content_part.added", json!({"type":"response.content_part.added","sequence_number":call.budget().next_sequence(),"item_id":message_id,"output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}})));
             let mut failure = None;
@@ -495,10 +395,10 @@ async fn create_inner(
                 let next_deadline = (tokio::time::Instant::now() + stream_idle).min(deadline);
                 let next = match tokio::time::timeout_at(next_deadline, provider_stream.next()).await {
                     Ok(Some(next)) => next,
-                    Ok(None) => { if completed { stream_state.breaker.success(context.adapter.id()); } else { failure = Some("LMX_STREAM_INTERRUPTED"); } break; },
+                    Ok(None) => { if completed { stream_state.mark_success(&context.target.connection).await; } else { failure = Some("LMX_STREAM_INTERRUPTED"); } break; },
                     Err(_) => {
                         call.budget().record_deadline(TimeoutLayer::GatewayStreamIdle, stream_idle);
-                        stream_state.breaker.open(context.adapter.id(), Instant::now(), Duration::from_secs(30));
+                        stream_state.mark_cooldown(&context.target.connection, Duration::from_secs(30), super::CooldownReason::TransientFailure).await;
                         failure = Some("LMX_PROCESS_TIMEOUT"); break;
                     },
                 };
@@ -515,7 +415,7 @@ async fn create_inner(
                     Ok(_) => { failure = Some("LMX_INVALID_RESPONSE"); break; },
                     Err(kind) => {
                         call.budget().record_timeout(&kind);
-                        super::breaker_error(&stream_state, context.adapter.id(), &kind);
+                        super::breaker_error(&stream_state, &context.target.connection, &kind).await;
                         failure = Some(super::adapter_error_details(&kind).1); break;
                     },
                 }
@@ -529,13 +429,13 @@ async fn create_inner(
             }
             let native_id = session.provider_session_id.lock().await.clone().or(context.provider_session_id);
             if store && !matches!(result.finish_reason, FinishReason::Length | FinishReason::Cancelled | FinishReason::ContentFilter) {
-                call.stage_mapping(localmux_storage::NewResponseMapping { owner_key_id: owner_key_id.clone(), conversation_id: context.conversation_id.clone(), response_id: response_id.clone(), model_id: context.model.clone(), adapter_id: context.adapter.id().into(), provider_session_id: native_id, previous_response_id: previous.clone(), created_at: created });
+                call.stage_mapping(localmux_storage::NewResponseMapping { owner_key_id: owner_key_id.clone(), conversation_id: context.conversation_id.clone(), response_id: response_id.clone(), model_id: context.target.descriptor.id.clone(), adapter_id: context.target.connection.id().into(), provider_session_id: native_id, previous_response_id: previous.clone(), created_at: created });
             }
             call.result(&result);
             yield Ok(event("response.output_text.done", json!({"type":"response.output_text.done","sequence_number":call.budget().next_sequence(),"item_id":message_id,"output_index":0,"content_index":0,"text":text})));
             yield Ok(event("response.content_part.done", json!({"type":"response.content_part.done","sequence_number":call.budget().next_sequence(),"item_id":message_id,"output_index":0,"content_index":0,"part":{"type":"output_text","text":text,"annotations":[]}})));
             yield Ok(event("response.output_item.done", json!({"type":"response.output_item.done","sequence_number":call.budget().next_sequence(),"output_index":0,"item":{"id":message_id,"type":"message","status":if matches!(result.finish_reason, FinishReason::Length | FinishReason::Cancelled | FinishReason::ContentFilter) { "incomplete" } else { "completed" },"role":"assistant","content":[{"type":"output_text","text":text,"annotations":[]}]}})));
-            let object = response_object((&response_id, &message_id), created, &context.model, &NormalizedResponse { text, provider_session_id: None, metadata: result }, previous.as_deref(), &metadata, &call.budget());
+            let object = response_object((&response_id, &message_id), created, &context.target.descriptor.id, &NormalizedResponse { text, provider_session_id: None, metadata: result }, previous.as_deref(), &metadata, &call.budget());
             let terminal = if object["status"] == "incomplete" { "response.incomplete" } else { "response.completed" };
             yield Ok(event(terminal, json!({"type":terminal,"sequence_number":call.budget().next_sequence(),"response":object})));
         };
@@ -545,9 +445,13 @@ async fn create_inner(
     }
     let result = match tokio::time::timeout_at(deadline, async {
         if let Some(native_id) = context.provider_session_id.as_deref() {
-            context.adapter.resume(normalized, native_id).await
+            context
+                .target
+                .connection
+                .resume(normalized, native_id)
+                .await
         } else {
-            context.adapter.invoke(normalized).await
+            context.target.connection.invoke(normalized).await
         }
     })
     .await
@@ -566,7 +470,7 @@ async fn create_inner(
         }
         Err(kind) => {
             call.budget().record_timeout(&kind);
-            super::breaker_error(&state, context.adapter.id(), &kind);
+            super::breaker_error(&state, &context.target.connection, &kind).await;
             return adapter_error(kind);
         }
     };
@@ -590,8 +494,8 @@ async fn create_inner(
             owner_key_id: key.id.clone(),
             conversation_id: context.conversation_id.clone(),
             response_id: response_id.clone(),
-            model_id: context.model.clone(),
-            adapter_id: context.adapter.id().into(),
+            model_id: context.target.descriptor.id.clone(),
+            adapter_id: context.target.connection.id().into(),
             provider_session_id: native_id.map(str::to_owned),
             previous_response_id: request.previous_response_id.clone(),
             created_at: created,
@@ -604,7 +508,7 @@ async fn create_inner(
     Json(response_object(
         (&response_id, &message_id),
         created,
-        &context.model,
+        &context.target.descriptor.id,
         &result,
         request.previous_response_id.as_deref(),
         &metadata,

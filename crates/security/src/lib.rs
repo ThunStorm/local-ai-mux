@@ -64,11 +64,14 @@ impl KeyRestrictions {
                 .allowed_routes
                 .iter()
                 .any(|id| id == requested || id == actual);
-        let connection_allowed = self.allowed_connections.is_empty()
-            || self.allowed_connections.iter().any(|id| id == connection);
-        let profile_allowed =
-            kind != AdapterKind::Agent || self.execution_profile != ExecutionProfile::InferenceOnly;
-        route_allowed && connection_allowed && profile_allowed
+        route_allowed && self.permits_connection(connection, kind)
+    }
+
+    pub fn permits_connection(&self, connection: &str, kind: AdapterKind) -> bool {
+        (self.allowed_connections.is_empty()
+            || self.allowed_connections.iter().any(|id| id == connection))
+            && (kind != AdapterKind::Agent
+                || self.execution_profile != ExecutionProfile::InferenceOnly)
     }
 }
 #[derive(Default)]

@@ -39,6 +39,7 @@ struct GatewayControl {
 struct MimoCodeSession {
     executable: String,
     adapter: Arc<dyn Adapter>,
+    generation: localmux_gateway::ConnectionGeneration,
     _child: tokio::process::Child,
     _dir: tempfile::TempDir,
     token_id: String,
@@ -337,6 +338,7 @@ async fn connect_app(
     app_id: String,
     executable: String,
 ) -> Result<Vec<String>, String> {
+    let _change = control.state.lock_connection_change(&app_id).await;
     let id = app_id.clone();
     let candidate = executable.clone();
     let valid = tokio::task::spawn_blocking(move || scanned_cli(&id, &candidate))
@@ -353,8 +355,10 @@ async fn connect_app(
     localmux_storage::upsert_connection(&control.state.pool, &app_id, &app_id, &executable)
         .await
         .map_err(|error| error.to_string())?;
-    control.state.register(adapter).await;
-    control.state.seed_catalog(&app_id, models.clone()).await;
+    control
+        .state
+        .register_with_catalog(adapter, models.clone())
+        .await;
     control.state.refresh_quota_for(&app_id, true).await;
     Ok(models.into_iter().map(|model| model.id).collect())
 }
@@ -485,6 +489,7 @@ async fn connect_mimo(
     if api_key.trim() != api_key || api_key.is_empty() || api_key.len() > 4096 {
         return Err("API Key 格式无效".into());
     }
+    let _change = control.state.lock_connection_change("mimo").await;
     let adapter = mimo_adapter(api_key.clone())?;
     let models = adapter
         .list_models()
@@ -512,8 +517,10 @@ async fn connect_mimo(
         .map_err(|_| "连接保存失败，凭据恢复也失败".to_owned())?;
         return Err(error.to_string());
     }
-    control.state.register(adapter).await;
-    control.state.seed_catalog("mimo", models.clone()).await;
+    control
+        .state
+        .register_with_catalog(adapter, models.clone())
+        .await;
     Ok(models.into_iter().map(|model| model.id).collect())
 }
 
@@ -522,6 +529,7 @@ async fn connect_mimocode(
     control: tauri::State<'_, GatewayControl>,
     executable: String,
 ) -> Result<Vec<String>, String> {
+    let _change = control.state.lock_connection_change("mimocode").await;
     let mut slot = control.mimocode.lock().await;
     if let Some(session) = slot.as_ref() {
         if session.executable != executable {
@@ -536,7 +544,10 @@ async fn connect_mimocode(
                 other => other.to_string(),
             })?;
         let ids = models.iter().map(|model| model.id.clone()).collect();
-        control.state.seed_catalog("mimocode", models).await;
+        control
+            .state
+            .seed_catalog_for("mimocode", session.generation, models)
+            .await;
         return Ok(ids);
     }
     let candidate = executable.clone();
@@ -619,11 +630,14 @@ async fn connect_mimocode(
     }
     let models = models?;
     let adapter = Arc::new(adapter);
-    control.state.register(adapter.clone()).await;
-    control.state.seed_catalog("mimocode", models.clone()).await;
+    let generation = control
+        .state
+        .register_with_catalog(adapter.clone(), models.clone())
+        .await;
     *slot = Some(MimoCodeSession {
         executable,
         adapter,
+        generation,
         _child: child,
         _dir: dir,
         token_id: scoped.id,
@@ -655,6 +669,7 @@ async fn disconnect_app(
     control: tauri::State<'_, GatewayControl>,
     app_id: String,
 ) -> Result<(), String> {
+    let _change = control.state.lock_connection_change(&app_id).await;
     if app_id == "mimocode" {
         let session = control
             .mimocode

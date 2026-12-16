@@ -38,3 +38,14 @@
 | `bash -n scripts/deploy-local-macos.sh` | 退出 0 | 脚本语法 |
 | `python3 tests/deployment/test_deploy_local_macos.py` | 退出 0，13 个方法通过 | `stage02-deploy.log` |
 | `bash scripts/verify.sh` | 退出 0，Rust 162 通过、2 忽略，前端 12 通过，类型检查及构建通过 | `stage02-verify.log` |
+
+## Stage 03 · WP02a → WP01 → WP02b
+
+| 命令或专项 | 结果 | 日志 |
+|---|---|---|
+| WP02a 旧 health 与旧限流结果固定时序 | 2 通过 | `stage03-wp02a.log` |
+| WP01 既有虚拟时钟测试同步到派发时点 | 7 通过 | `stage03-wp01-lane.log` |
+| WP02b 慢目录反例及修复 | 修复前退出 101；修复后的完整连接回归通过 | `stage03-wp02b-before.log`、`stage03-rust.log` |
+| Gateway、Router、API types、Storage、Security、Desktop 测试 | 退出 0，103 通过，1 个真实 CLI 忽略 | `stage03-rust.log` |
+| 相关六 crate `cargo clippy --all-targets -- -D warnings` | 退出 0 | `stage03-clippy.log` |
+| `LOCALMUX_TEST_PORT=18328 bash scripts/sdk-smoke.sh` | 退出 0，两套 SDK 各 25 通过 | `stage03-sdk.log` |
