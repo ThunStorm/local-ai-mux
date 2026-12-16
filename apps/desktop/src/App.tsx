@@ -8,7 +8,7 @@ import config from "../src-tauri/tauri.conf.json";
 import MacShell, { type Locale, type Theme, type View } from "./MacShell";
 import Overview from "./Overview";
 import ApiQuickSetup from "./ApiQuickSetup";
-import ApplicationInventory, { type Detection, type QuotaBucket } from "./ApplicationInventory";
+import ApplicationInventory, { type ConnectionVerification, type Detection, type QuotaBucket } from "./ApplicationInventory";
 import QuotaLines from "./QuotaLines";
 import "./App.css";
 
@@ -28,8 +28,8 @@ const defaultKeyPolicy: KeyPolicy = { allowed_routes: [], allowed_connections: [
 const isConnectable = (app: Detection) => app.connectability === "SUPPORTED_VERSION_UNKNOWN" && !!app.executable;
 const quotaGuides: Record<string, string> = { qoder: "https://docs.qoder.com/cli/usage", codebuddy: "https://www.codebuddy.cn/docs/cli/reference", mimo: "https://platform.xiaomimimo.com/" };
 const copy = {
-  zh: { home: "总览", discover: "应用与连接", routing: "路由", sessions: "会话", api: "API", welcome: "欢迎使用LocalAiMux", intro: "扫描已安装的 AI 应用，显式连接官方运行时，再复制本机 API 配置。", phase: "当前阶段", phaseValue: "本机桌面 AI API", detected: "发现应用", scan: "重新扫描", scanning: "扫描中…", none: "未发现目标应用", roots: "已检查的位置", diagnostics: "诊断信息", detectedOnly: "仅检测到，尚未连接", broken: "安装不完整", add: "添加", addDesktop: "添加应用", addedState: "已添加应用（仅登记）", removeDesktop: "移除应用", pending: "该 Adapter 尚未接入；后续阶段开放连接", firstRun: "首次使用", steps: "欢迎 → 扫描 → 连接 → 开启 API", later: "稍后继续", apiTitle: "本地 API", running: "运行中", stopped: "未启动", start: "启动 API", stop: "停止 API", createKey: "创建 API Key", keyOnce: "请立即复制。此 Key 仅显示一次，数据库只存哈希。", copy: "复制", copied: "已复制", revoke: "撤销此 Key", language: "语言", theme: "外观", system: "跟随系统", light: "浅色", dark: "深色", unavailable: "桌面服务不可用", connected: "已保存连接", disconnect: "断开", connecting: "连接中…", connectedState: "已连接", loginHint: "请先在对应官方 CLI 完成登录，再重试连接", versionUnverified: "CLI 版本未验证", routeTitle: "虚拟路由", refresh: "刷新目录与额度", unavailableRoute: "暂无符合条件的模型", reserveFree: "允许已确认可用的 Reserve 进入 free", metered: "balanced 允许计费模型（可能产生费用）", bestModel: "best 指定模型 ID", priority: "优先级模型 ID（逗号分隔）", save: "保存路由策略", saving: "保存中…", quota: "官方额度", quotaUnknown: "上游尚未报告额度，状态未知", providerReported: "上游报告", estimated: "估算", unknown: "未知", sessionTitle: "会话记录", sessionEmpty: "暂无续接会话。完整完成且允许保存的 Responses 调用会出现在这里。", sessionResume: "支持上游续接", sessionNoResume: "上游不支持续接", sessionEvents: "路由事件", noEvents: "暂无路由事件", lastActive: "最近活动", sessionRefresh: "刷新会话", profile: "执行权限", inferenceOnly: "仅推理（默认）", readOnlyAgent: "只读 Agent", agentWarning: "只读 Agent 允许调用已连接的官方 CLI。LocalAiMux 会请求只读模式，但上游运行时仍自行管理工具权限。", allowedRoutes: "允许的模型 / 虚拟路由（逗号分隔，留空为全部）", allowedConnections: "允许的连接 ID（逗号分隔，留空为全部）", rateLimit: "每分钟请求上限" },
-  en: { home: "Overview", discover: "Apps & connections", routing: "Routing", sessions: "Sessions", api: "API", welcome: "Welcome to LocalAiMux", intro: "Find installed AI apps, explicitly connect official runtimes, then copy a local API configuration.", phase: "Current phase", phaseValue: "Desktop AI API", detected: "Found apps", scan: "Rescan", scanning: "Scanning…", none: "No target apps found", roots: "Locations checked", diagnostics: "Diagnostics", detectedOnly: "Detected, not connected", broken: "Incomplete installation", add: "Add", addDesktop: "Add app", addedState: "Added app (inventory only)", removeDesktop: "Remove app", pending: "This adapter is not available yet", firstRun: "First run", steps: "Welcome → Scan → Connect → Start API", later: "Continue later", apiTitle: "Local API", running: "Running", stopped: "Stopped", start: "Start API", stop: "Stop API", createKey: "Create API key", keyOnce: "Copy now. This key is shown only once; the database stores its hash.", copy: "Copy", copied: "Copied", revoke: "Revoke this key", language: "Language", theme: "Appearance", system: "System", light: "Light", dark: "Dark", unavailable: "Desktop service unavailable", connected: "Saved connections", disconnect: "Disconnect", connecting: "Connecting…", connectedState: "Connected", loginHint: "Sign in through the official CLI, then retry", versionUnverified: "CLI version unverified", routeTitle: "Virtual routes", refresh: "Refresh catalog and quota", unavailableRoute: "No eligible model", reserveFree: "Allow confirmed available Reserve in free", metered: "Allow metered models in balanced (may incur charges)", bestModel: "Explicit model ID for best", priority: "Priority model IDs (comma separated)", save: "Save route policy", saving: "Saving…", quota: "Official quota", quotaUnknown: "No upstream quota report; status unknown", providerReported: "Provider reported", estimated: "Estimated", unknown: "Unknown", sessionTitle: "Conversations", sessionEmpty: "No resume sessions yet. Stored, completed Responses calls appear here.", sessionResume: "Upstream resume available", sessionNoResume: "Upstream resume unavailable", sessionEvents: "Routing events", noEvents: "No routing events", lastActive: "Last active", sessionRefresh: "Refresh sessions", profile: "Execution profile", inferenceOnly: "Inference only (default)", readOnlyAgent: "Read-only agent", agentWarning: "Read-only agent calls connected official CLIs. LocalAiMux requests read-only mode; the upstream runtime controls its own tool permissions.", allowedRoutes: "Allowed model / virtual route IDs (comma separated; blank = all)", allowedConnections: "Allowed connection IDs (comma separated; blank = all)", rateLimit: "Requests per minute" },
+  zh: { home: "总览", discover: "应用与连接", routing: "路由", sessions: "会话", api: "API", welcome: "欢迎使用LocalAiMux", intro: "扫描已安装的 AI 应用，显式连接官方运行时，再复制本机 API 配置。", phase: "当前阶段", phaseValue: "本机桌面 AI API", detected: "发现应用", scan: "重新扫描", scanning: "扫描中…", none: "未发现目标应用", roots: "已检查的位置", diagnostics: "诊断信息", detectedOnly: "仅检测到，尚未连接", broken: "安装不完整", add: "添加", addDesktop: "添加应用", addedState: "已添加应用（仅登记）", removeDesktop: "移除应用", pending: "该 Adapter 尚未接入；后续阶段开放连接", firstRun: "首次使用", steps: "欢迎 → 扫描 → 连接 → 开启 API", later: "稍后继续", apiTitle: "本地 API", running: "运行中", stopped: "未启动", start: "启动 API", stop: "停止 API", createKey: "创建 API Key", keyOnce: "请立即复制。此 Key 仅显示一次，数据库只存哈希。", copy: "复制", copied: "已复制", revoke: "撤销此 Key", language: "语言", theme: "外观", system: "跟随系统", light: "浅色", dark: "深色", unavailable: "桌面服务不可用", connected: "已保存连接", connectedState: "已连接", loginHint: "请先在对应官方 CLI 完成登录，再重试连接", versionUnverified: "CLI 版本未验证", routeTitle: "虚拟路由", refresh: "刷新目录与额度", unavailableRoute: "暂无符合条件的模型", reserveFree: "允许已确认可用的 Reserve 进入 free", metered: "balanced 允许计费模型（可能产生费用）", bestModel: "best 指定模型 ID", priority: "优先级模型 ID（逗号分隔）", save: "保存路由策略", saving: "保存中…", quota: "官方额度", quotaUnknown: "上游尚未报告额度，状态未知", providerReported: "上游报告", estimated: "估算", unknown: "未知", sessionTitle: "会话记录", sessionEmpty: "暂无续接会话。完整完成且允许保存的 Responses 调用会出现在这里。", sessionResume: "支持上游续接", sessionNoResume: "上游不支持续接", sessionEvents: "路由事件", noEvents: "暂无路由事件", lastActive: "最近活动", sessionRefresh: "刷新会话", profile: "执行权限", inferenceOnly: "仅推理（默认）", readOnlyAgent: "只读 Agent", agentWarning: "只读 Agent 允许调用已连接的官方 CLI。LocalAiMux 会请求只读模式，但上游运行时仍自行管理工具权限。", allowedRoutes: "允许的模型 / 虚拟路由（逗号分隔，留空为全部）", allowedConnections: "允许的连接 ID（逗号分隔，留空为全部）", rateLimit: "每分钟请求上限" },
+  en: { home: "Overview", discover: "Apps & connections", routing: "Routing", sessions: "Sessions", api: "API", welcome: "Welcome to LocalAiMux", intro: "Find installed AI apps, explicitly connect official runtimes, then copy a local API configuration.", phase: "Current phase", phaseValue: "Desktop AI API", detected: "Found apps", scan: "Rescan", scanning: "Scanning…", none: "No target apps found", roots: "Locations checked", diagnostics: "Diagnostics", detectedOnly: "Detected, not connected", broken: "Incomplete installation", add: "Add", addDesktop: "Add app", addedState: "Added app (inventory only)", removeDesktop: "Remove app", pending: "This adapter is not available yet", firstRun: "First run", steps: "Welcome → Scan → Connect → Start API", later: "Continue later", apiTitle: "Local API", running: "Running", stopped: "Stopped", start: "Start API", stop: "Stop API", createKey: "Create API key", keyOnce: "Copy now. This key is shown only once; the database stores its hash.", copy: "Copy", copied: "Copied", revoke: "Revoke this key", language: "Language", theme: "Appearance", system: "System", light: "Light", dark: "Dark", unavailable: "Desktop service unavailable", connected: "Saved connections", connectedState: "Connected", loginHint: "Sign in through the official CLI, then retry", versionUnverified: "CLI version unverified", routeTitle: "Virtual routes", refresh: "Refresh catalog and quota", unavailableRoute: "No eligible model", reserveFree: "Allow confirmed available Reserve in free", metered: "Allow metered models in balanced (may incur charges)", bestModel: "Explicit model ID for best", priority: "Priority model IDs (comma separated)", save: "Save route policy", saving: "Saving…", quota: "Official quota", quotaUnknown: "No upstream quota report; status unknown", providerReported: "Provider reported", estimated: "Estimated", unknown: "Unknown", sessionTitle: "Conversations", sessionEmpty: "No resume sessions yet. Stored, completed Responses calls appear here.", sessionResume: "Upstream resume available", sessionNoResume: "Upstream resume unavailable", sessionEvents: "Routing events", noEvents: "No routing events", lastActive: "Last active", sessionRefresh: "Refresh sessions", profile: "Execution profile", inferenceOnly: "Inference only (default)", readOnlyAgent: "Read-only agent", agentWarning: "Read-only agent calls connected official CLIs. LocalAiMux requests read-only mode; the upstream runtime controls its own tool permissions.", allowedRoutes: "Allowed model / virtual route IDs (comma separated; blank = all)", allowedConnections: "Allowed connection IDs (comma separated; blank = all)", rateLimit: "Requests per minute" },
 };
 
 function App() {
@@ -63,7 +63,7 @@ function App() {
   const [modelTests, setModelTests] = useState<Record<string, ModelTestStatus>>({});
   const loginAttempts = useRef<Record<string, number>>({});
   const [connecting, setConnecting] = useState<string | null>(null);
-  const [mimoKey, setMimoKey] = useState("");
+  const [connectionVerifications, setConnectionVerifications] = useState<Record<string, ConnectionVerification>>({});
   const [key, setKey] = useState<NewApiKey | null>(null);
   const [keys, setKeys] = useState<KeySummary[]>([]);
   const [keyPolicy, setKeyPolicy] = useState<KeyPolicy>(defaultKeyPolicy);
@@ -161,20 +161,43 @@ function App() {
     catch (cause) { setError(String(cause)); }
   }
   async function connectApp(appId: string, executable: string) {
-    setConnecting(appId); setError("");
+    const isMimoCode = appId === "mimo";
+    const connectionId = isMimoCode ? "mimocode" : appId;
+    setConnecting(connectionId); setError("");
+    setConnectionVerifications(current => ({ ...current, [appId]: { executable, status: "VERIFYING" } }));
     try {
-      const models = await invoke<string[]>("connect_app", { appId, executable });
+      const models = isMimoCode
+        ? await invoke<string[]>("connect_mimocode", { executable })
+        : await invoke<string[]>("connect_app", { appId, executable });
       setSelectedModels(current => ({ ...current, [appId]: models }));
-      setAuthStatuses(current => ({ ...current, [executable]: "READY" }));
-      setModelTests(current => Object.fromEntries(Object.entries(current).filter(([model]) => !model.startsWith(`${appId}/`))));
-      setConnectedApps(current => [...current.filter(([id]) => id !== appId), [appId, executable]]);
-      setRouteStatus(await invoke<[string, string | null][]>("routing_status"));
-      setQuotaBuckets(await invoke<QuotaBucket[]>("quota_buckets"));
+      if (!isMimoCode) setAuthStatuses(current => ({ ...current, [executable]: "READY" }));
+      setModelTests(current => Object.fromEntries(Object.entries(current).filter(([model]) => !model.startsWith(`${connectionId}/`))));
+      setConnectedApps(current => [...current.filter(([id]) => id !== connectionId), [connectionId, executable]]);
+      setConnectionVerifications(current => ({ ...current, [appId]: { executable, status: "VERIFIED" } }));
     } catch (cause) {
       const message = String(cause);
-      if (message.includes("authentication required")) setAuthStatuses(current => ({ ...current, [executable]: "AUTH_REQUIRED" }));
-      setError(locale === "zh" && message.includes("authentication required") ? appId === "qoder" || appId === "qoder-cn" ? `${appId === "qoder-cn" ? "Qoder CN" : "Qoder"} CLI 尚未登录；请在应用卡片启动官方登录，完成后验证连接。` : t.loginHint : locale === "zh" && appId === "codebuddy" && message.includes("model unavailable") ? "CodeBuddy CLI 尚未选定模型；请在官方 CLI 选择模型后重试。" : locale === "zh" && message.includes("adapter unsupported") ? `${appId} 官方 CLI 返回了当前版本无法识别的模型目录，请更新 CLI 后重试。` : message);
-    } finally { setConnecting(null); }
+      const authRequired = message.includes("authentication required");
+      let detail = message;
+      if (authRequired) {
+        setAuthStatuses(current => ({ ...current, [executable]: "AUTH_REQUIRED" }));
+        detail = t.loginHint;
+      } else if (locale === "zh" && appId === "codebuddy" && message.includes("model unavailable")) {
+        detail = "CodeBuddy CLI 尚未选定模型，请在官方 CLI 选择模型后重试。";
+      } else if (locale === "zh" && !isMimoCode && message.includes("adapter unsupported")) {
+        detail = "官方 CLI 返回的模型目录无法识别，请更新 CLI 后重试。";
+      }
+      setConnectionVerifications(current => ({ ...current, [appId]: { executable, status: "FAILED", detail } }));
+      setConnecting(null);
+      return false;
+    }
+    const refreshes = [invoke<[string, string | null][]>("routing_status").then(setRouteStatus)];
+    if (!isMimoCode) refreshes.push(invoke<QuotaBucket[]>("quota_buckets").then(setQuotaBuckets));
+    const refreshResults = await Promise.allSettled(refreshes);
+    if (refreshResults.some(result => result.status === "rejected")) {
+      setError(locale === "zh" ? "连接验证已通过，本地路由或额度刷新失败。" : "Connection verified. Refreshing local routing or quota failed.");
+    }
+    setConnecting(null);
+    return true;
   }
   async function loginCli(appId: string, executable: string) {
     setConnecting(`${appId}-login`); setError(""); setAuthMessage("");
@@ -219,38 +242,14 @@ function App() {
       setError(String(cause));
     }
   }
-  async function connectMimo() {
-    setConnecting("mimo"); setError("");
-    try {
-      const models = await invoke<string[]>("connect_mimo", { apiKey: mimoKey });
-      setMimoKey("");
-      setSelectedModels(current => ({ ...current, mimo: models }));
-      setConnectedApps(current => [...current.filter(([id]) => id !== "mimo"), ["mimo", "session-credential:mimo"]]);
-      setRouteStatus(await invoke<[string, string | null][]>("routing_status"));
-      setQuotaBuckets(await invoke<QuotaBucket[]>("quota_buckets"));
-    } catch (cause) { setError(String(cause)); }
-    finally { setConnecting(null); }
-  }
-  async function connectMimoCode(executable: string) {
-    setConnecting("mimocode"); setError("");
-    try {
-      const models = await invoke<string[]>("connect_mimocode", { executable });
-      setSelectedModels(current => ({ ...current, mimo: models }));
-      setModelTests(current => Object.fromEntries(Object.entries(current).filter(([model]) => !model.startsWith("mimocode/"))));
-      setConnectedApps(current => [...current.filter(([id]) => id !== "mimocode"), ["mimocode", executable]]);
-      setRouteStatus(await invoke<[string, string | null][]>("routing_status"));
-    } catch (cause) {
-      if (String(cause).includes("authentication required")) setAuthStatuses(current => ({ ...current, [executable]: "AUTH_REQUIRED" }));
-      setError(String(cause));
-    }
-    finally { setConnecting(null); }
-  }
   async function disconnectApp(appId: string) {
     setConnecting(appId); setError("");
     try {
       await invoke("disconnect_app", { appId });
       setConnectedApps(current => current.filter(([id]) => id !== appId));
-      setSelectedModels(current => { const next = { ...current }; delete next[appId === "mimocode" ? "mimo" : appId]; return next; });
+      const inventoryId = appId === "mimocode" ? "mimo" : appId;
+      setSelectedModels(current => { const next = { ...current }; delete next[inventoryId]; return next; });
+      setConnectionVerifications(current => { const next = { ...current }; delete next[inventoryId]; return next; });
       setRouteStatus(await invoke<[string, string | null][]>("routing_status"));
       setQuotaBuckets(await invoke<QuotaBucket[]>("quota_buckets"));
     } catch (cause) { setError(String(cause)); }
@@ -338,9 +337,8 @@ function App() {
       {!report && error?.view !== view && <p aria-live="polite">{t.scanning}</p>}
       {report && <>{shownApplications.length === 0 && <p className="empty">{t.none}</p>}
         {authMessage && <p className="notice" role="status">{authMessage}</p>}
-        <ApplicationInventory runtimeStatuses={runtimeStatuses} applications={shownApplications} connected={connectedApps} added={addedApps} selectedModels={selectedModels} authStatuses={authStatuses} modelTests={modelTests} quotaBuckets={quotaBuckets} connecting={connecting} adding={addingApp} locale={locale} onConnect={connectApp} onConnectMimoCode={connectMimoCode} onCheckAuth={checkCliAuth} onCliLogin={loginCli} onVerifyModel={verifyAppModel} onHide={hideApp} onDisconnect={disconnectApp} onToggleAdded={toggleDetectedApp} />
+        <ApplicationInventory runtimeStatuses={runtimeStatuses} applications={shownApplications} connected={connectedApps} added={addedApps} selectedModels={selectedModels} authStatuses={authStatuses} connectionVerifications={connectionVerifications} modelTests={modelTests} quotaBuckets={quotaBuckets} connecting={connecting} adding={addingApp} locale={locale} onConnect={connectApp} onCheckAuth={checkCliAuth} onCliLogin={loginCli} onVerifyModel={verifyAppModel} onHide={hideApp} onDisconnect={disconnectApp} onToggleAdded={toggleDetectedApp} />
         {hiddenApplications.length > 0 && <details className="roots"><summary>{locale === "zh" ? `已移出列表 (${hiddenApplications.length})` : `Hidden apps (${hiddenApplications.length})`}</summary><ul>{hiddenApplications.map(([id, name]) => <li key={id}>{name} <button className="quiet" onClick={() => restoreApp(id)}>{locale === "zh" ? "恢复显示" : "Restore"}</button></li>)}</ul></details>}
-        {shownApplications.some(app => app.app_id === "mimo") && <div className="card mimo-connect"><h2>Xiaomi MiMo API</h2><p>{locale === "zh" ? "使用小米开放平台 API Key 连接；桌面应用登录态不与 API 共用。研发版仅在本次运行的内存中保存 Key，重启后需要重新连接。" : "Connect with a MiMo API key. Desktop sign-in is separate. This development build keeps the key in memory only; reconnect after restart."}</p>{connectedApps.some(([id]) => id === "mimo") ? <button disabled={connecting !== null} onClick={() => disconnectApp("mimo")}>{t.disconnect}</button> : <><label>API Key <input type="password" autoComplete="off" value={mimoKey} onChange={event => setMimoKey(event.target.value)} /></label><button disabled={connecting !== null || !mimoKey} onClick={connectMimo}>{connecting === "mimo" ? t.connecting : locale === "zh" ? "连接 MiMo API" : "Connect MiMo API"}</button></>}</div>}
         {report.applications.some(app => app.app_id === "qoder" && app.detection_source !== "executable") && !report.applications.some(app => app.app_id === "qoder" && isConnectable(app)) && <p className="notice">{locale === "zh" ? "Qoder 桌面版未提供可调用 CLI。请按官方说明安装并登录 Qoder CLI，然后重新扫描。" : "Install and sign in to the official Qoder CLI, then rescan."} <a href="https://docs.qoder.com/cli/installation" target="_blank" rel="noreferrer">{locale === "zh" ? "官方安装说明" : "Official installation guide"}</a></p>}
         <details className="roots"><summary>{t.roots} ({report.scanned_roots.length})</summary><ul>{report.scanned_roots.map(root => <li key={root}>{root}</li>)}</ul></details></>}
     </section>}

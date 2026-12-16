@@ -5,14 +5,14 @@
   --page:#eef1f6; --sidebar:rgba(228,234,244,.72); --surface:#fafbfd; --inset:#edf1f7;
   --ink:#18202d; --muted:#5f6876; --soft:#697487; --line:#d7dde5; --control:#85909f;
   --accent:#0068db; --accent-soft:#e3eeff; --on-accent:#fff;
-  --danger:#ab343b; --shine:rgba(255,255,255,.9); --shadow:0 7px 24px rgba(32,51,84,.07);
+  --success:#11633e; --danger:#ab343b; --shine:rgba(255,255,255,.9); --shadow:0 7px 24px rgba(32,51,84,.07);
 }
 :root[data-theme="dark"] {
   color-scheme:dark;
   --page:#191d25; --sidebar:rgba(40,48,63,.8); --surface:#1c212a; --inset:#2a3140;
   --ink:#f1f3f7; --muted:#aeb6c4; --soft:#a6b3c7; --line:#3e4655; --control:#748093;
   --accent:#78b5ff; --accent-soft:#263d5e; --on-accent:#14243c;
-  --danger:#ffb4b8; --shine:rgba(207,223,250,.17); --shadow:0 7px 24px rgba(0,0,0,.16);
+  --success:#9ce0bd; --danger:#ffb4b8; --shine:rgba(207,223,250,.17); --shadow:0 7px 24px rgba(0,0,0,.16);
 }
 @media (prefers-color-scheme:dark) {
   :root:not([data-theme="light"]):not([data-theme="dark"]) {
@@ -20,7 +20,7 @@
     --page:#191d25; --sidebar:rgba(40,48,63,.8); --surface:#1c212a; --inset:#2a3140;
     --ink:#f1f3f7; --muted:#aeb6c4; --soft:#a6b3c7; --line:#3e4655; --control:#748093;
     --accent:#78b5ff; --accent-soft:#263d5e; --on-accent:#14243c;
-    --danger:#ffb4b8; --shine:rgba(207,223,250,.17); --shadow:0 7px 24px rgba(0,0,0,.16);
+    --success:#9ce0bd; --danger:#ffb4b8; --shine:rgba(207,223,250,.17); --shadow:0 7px 24px rgba(0,0,0,.16);
   }
 }
 * { box-sizing: border-box; }
@@ -117,6 +117,11 @@ summary { cursor: pointer; }
 .inventory-state { min-width: 0; }
 .state-label { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; line-height: 1.3; }
 .state-label.saved { color: var(--ink); font-weight: 550; }
+.connection-result:not(:empty) { margin-bottom: 5px; }
+.connection-badge { display: inline-flex; align-items: baseline; gap: 5px; max-width: 100%; padding: 2px 8px; border: 1px solid currentColor; border-radius: 12px; color: var(--accent); font-size: 12px; font-weight: 650; }
+.connection-badge[data-status="VERIFIED"] { color: var(--success); }
+.connection-badge[data-status="FAILED"], .connection-result small { color: var(--danger); }
+.connection-result small { display: block; margin-top: 3px; overflow-wrap: anywhere; }
 .auth-state { display: block; margin-top: 3px; color: var(--muted); font-size: 11px; }
 .quota-lines { display: grid; gap: 2px; margin-top: 4px; }
 .quota-lines small { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
@@ -136,11 +141,6 @@ summary { cursor: pointer; }
 .model-test span { color: var(--muted); }
 .roots { display: block; margin-top: 18px; color: var(--muted); font-size: 11px; }
 .roots ul { padding-left: 18px; overflow-wrap: anywhere; }
-.card.mimo-connect { display: grid; gap: 8px; margin-top: 24px; padding: 20px 0; border: 0; border-top: 1px solid var(--line); border-radius: 0; background: transparent; box-shadow: none; }
-.mimo-connect h2 { margin: 0; font-size: 16px; }
-.mimo-connect p { margin: 0; color: var(--muted); }
-.mimo-connect label { display: grid; gap: 5px; max-width: 340px; }
-.mimo-connect button { justify-self: start; }
 
 .api-setup { border-top: 1px solid var(--line); }
 .config-row { display: grid; grid-template-columns: 155px minmax(0, 1fr); gap: 12px; padding: 15px 0; border-bottom: 1px solid var(--line); }
