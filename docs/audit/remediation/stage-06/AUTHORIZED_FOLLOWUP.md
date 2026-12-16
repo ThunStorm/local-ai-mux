@@ -6,7 +6,7 @@ do-not-litter 独立分支 `codex/localmux-retry-consumer` 提交 `fcc58a638e609
 
 - 使用当前 LocalAiMux 合成服务及上述下游代码，原 6 项组合合同全部通过。之前发送两次 POST 的持久化 500 现为一次。
 - 五种下游错误回归均配置备用模型，验证主模型只派发一次且备用零次。相关代码 Ruff 通过。do-not-litter 后端全量 1107 通过、4 跳过。
-- 下游两个工作树的源码交付与部署独立。该下游提交已本地验证；实际 do-not-litter 服务仍待单独部署和运行态复验。
+- 2026-12-16 21:53 获单独授权后，do-not-litter 生产已切换至 fcc58a6。API、Worker、SQLite 0029 完整性与外键检查通过，重启前后 56 张业务表一致。真实 Worker 连通小样仅新增一条 Qoder/Qwen3.8-Flash 调用，完成时长 7306 ms，Token 未报告。样例前后 Job、租约和在途外部调用均为空闲，LocalAiMux 回环 API 恢复到停止状态。
 
 ## LocalAiMux macOS 重部署
 
@@ -18,7 +18,7 @@ do-not-litter 独立分支 `codex/localmux-retry-consumer` 提交 `fcc58a638e609
 
 ## 当前待独立验收
 
-macOS 下一次登录触发、托盘本身的原生点击、Windows 原生进程树及真实 Provider 生成仍未执行。下游合成门禁已通过，实际生产下游需加载已验证候选后再复验。合并、远程推送与正式发布留在原审批边界。
+macOS 下一次登录触发、托盘本身的原生点击、Windows 原生进程树及真实 Provider 生成仍未执行。下游合成与生产 Worker 小样均通过。合并、远程推送与正式发布留在原审批边界。
 
 ## 长流补测
 

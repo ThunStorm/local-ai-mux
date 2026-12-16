@@ -26,4 +26,4 @@
 | LOCAL-020 | P2 | 周期 IPC 旧快照覆盖新的运行状态 | 已关闭，轮询按资源丢弃旧成功及旧错误。见[验收](stage-04/ACCEPTANCE.md) |
 | LOCAL-021 | P2 | 已加载登录代理重新注册缺少失败补偿 | WP10 | 已关闭，隔离故障回归及真实安装和代理重新加载通过，下次登录待验。见[续办](stage-06/AUTHORIZED_FOLLOWUP.md) |
 
-Stage 06 首次下游持久化 500 重试阻断已由 fcc58a6 在联合合成验收中关闭。生产下游部署另验，详见[授权续办](stage-06/AUTHORIZED_FOLLOWUP.md)。
+Stage 06 首次下游持久化 500 重试阻断已由 fcc58a6 在联合合成验收中关闭。生产下游已部署且真实 Worker 单次派发已验，详见[授权续办](stage-06/AUTHORIZED_FOLLOWUP.md)。
